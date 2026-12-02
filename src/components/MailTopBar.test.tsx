@@ -22,6 +22,24 @@ async function click(text: string) {
   expect(button).toBeTruthy()
   await act(async () => button.click())
 }
+describe('mobile mailbox drawer toggle', () => {
+  it('is absent unless the shell can open the drawer', async () => {
+    await act(async () => root.render(<MailTopBar {...props()} />))
+    expect(container.querySelector('[data-nav-toggle]')).toBeNull()
+  })
+  it('says whether the drawer is open and asks the shell to toggle it', async () => {
+    const onToggleNav = vi.fn()
+    await act(async () => root.render(<MailTopBar {...props()} onToggleNav={onToggleNav} navOpen={false} />))
+    const toggle = container.querySelector('[data-nav-toggle]') as HTMLButtonElement
+    expect(toggle.getAttribute('aria-label')).toBe('Open mailboxes')
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(toggle.getAttribute('aria-controls')).toBe('puremail-nav-rail')
+    await act(async () => toggle.click())
+    expect(onToggleNav).toHaveBeenCalledOnce()
+    await act(async () => root.render(<MailTopBar {...props()} onToggleNav={onToggleNav} navOpen />))
+    expect(container.querySelector('[data-nav-toggle]')?.getAttribute('aria-label')).toBe('Close mailboxes')
+  })
+})
 describe('server search results', () => {
   it('opens Calendar beside Mail from the labeled toolbar icon', async () => {
     const openCalendar = vi.fn()

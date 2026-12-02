@@ -136,6 +136,15 @@ export const MailFrame = styled.div`
   color: var(--platform-colors-text);
   font-size: var(--pure-chrome-ui-size);
   font-family: var(--platform-typography-font-family);
+
+  /* A surface palette (Sepia) owns the grounds: the window takes the palette's
+     bg, the list/reader paper its surface, rather than a transparent glass
+     canvas or a pinned white page. */
+  [data-platform-surface-palette='sepia'] & {
+    --puremail-message-bg: var(--ps-surface, var(--platform-colors-surface, var(--pure-page, #fff)));
+    --puremail-empty-surface: var(--puremail-message-bg);
+    background: var(--platform-colors-bg, var(--canvas));
+  }
 `
 
 
@@ -147,15 +156,27 @@ export const FilterChipRow = styled.div`
   display: flex;
   height: 30px;
   flex: none;
+  min-width: 0;
   align-items: center;
   gap: 4px;
   border-bottom: 1px solid var(--puremail-line);
   padding: 0 12px;
   overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
   scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
 
   &::-webkit-scrollbar {
     display: none;
+  }
+
+  /* Phone width or a finger: tabs scroll sideways (never clip) at a 44px target. */
+  @media (max-width: 768px), (pointer: coarse) {
+    height: 44px;
+    gap: 2px;
+    padding: 0 8px;
+    scroll-padding-inline: 8px;
   }
 `
 
@@ -178,6 +199,13 @@ export const FilterChip = styled.button<{ $active?: boolean }>`
 
   &:hover {
     color: var(--n-ink);
+  }
+
+  @media (max-width: 768px), (pointer: coarse) {
+    height: 44px;
+    min-width: 44px;
+    padding: 0 12px;
+    font-size: 13px;
   }
 `
 
@@ -4030,6 +4058,24 @@ export const MailTopBar = styled.header`
   > * {
     flex: none;
   }
+
+  /* Phone width: the drawer toggle, a search field that takes the rest, and
+     only the actions that matter on a phone. Density, the reading-pane
+     switcher and Calendar-beside-Mail have no meaning at 390px. */
+  @media (max-width: 768px) {
+    height: 56px;
+    gap: 4px;
+    padding: 0 6px;
+
+    [data-mobile-hide] {
+      display: none !important;
+    }
+  }
+  @media (max-width: 420px) {
+    [data-narrow-hide] {
+      display: none !important;
+    }
+  }
 `
 
 /** Anchors the results panel under the permanent search field. */
@@ -4038,6 +4084,14 @@ export const TopSearchWrap = styled.div`
   flex: 1 1 auto;
   min-width: 120px;
   max-width: 560px;
+
+  @media (max-width: 768px) {
+    && {
+      flex: 1 1 0;
+      min-width: 0;
+      max-width: none;
+    }
+  }
 `
 
 export const TopSearchField = styled.div.attrs(chrome('field'))`
@@ -4046,6 +4100,21 @@ export const TopSearchField = styled.div.attrs(chrome('field'))`
     height: var(--pure-chrome-icon);
     flex: none;
     color: var(--pure-chrome-muted);
+  }
+
+  @media (max-width: 768px) {
+    && {
+      height: 40px;
+      padding: 0 10px;
+    }
+    /* The ⌘K hint is a keyboard fact; a phone has no keyboard to hint at. */
+    > [data-chrome='meta'] {
+      display: none;
+    }
+    /* 16px stops iOS zooming the page on focus. */
+    input {
+      font-size: 16px;
+    }
   }
 `
 
@@ -4182,6 +4251,7 @@ export const TopBarIconButton = styled.button.attrs(chrome('toolbar-control'))<{
     width: 15px;
     height: 15px;
     flex: none;
+    stroke-width: 1.75;
     animation: ${({ $fetching }) =>
       $fetching ? 'puremail-fetch-spin 900ms linear infinite' : 'none'};
   }
@@ -4194,11 +4264,47 @@ export const TopBarIconButton = styled.button.attrs(chrome('toolbar-control'))<{
     }
   }
   ${fastTipCss}
+
+  @media (max-width: 768px), (pointer: coarse) {
+    && {
+      min-width: 44px;
+      height: 44px;
+    }
+    && svg {
+      width: 18px;
+      height: 18px;
+    }
+  }
+  /* Hover tooltips mean nothing to a finger and would stick after a tap. */
+  @media (hover: none) {
+    &[aria-label]::after {
+      display: none;
+    }
+  }
+`
+
+/**
+ * Opens the mailbox navigation as a slide-over drawer. Exists only below
+ * 768px, where the rail no longer fits beside the list.
+ */
+export const TopBarNavToggle = styled(TopBarIconButton)`
+  && {
+    display: none;
+  }
+  @media (max-width: 768px) {
+    && {
+      display: inline-flex;
+    }
+  }
 `
 
 export const TopBarSpacer = styled.span`
   flex: 1 1 auto;
   min-width: 0;
+
+  @media (max-width: 768px) {
+    display: none;
+  }
 `
 
 export const TopAccountChip = styled.button.attrs(chrome('toolbar-select'))`
@@ -4214,6 +4320,26 @@ export const TopAccountChip = styled.button.attrs(chrome('toolbar-select'))`
     width: 10px;
     height: 10px;
     color: var(--pure-chrome-muted);
+  }
+
+  /* Phone width: the avatar alone, as a 44px square. The address is in the menu. */
+  @media (max-width: 768px) {
+    && {
+      width: 44px;
+      height: 44px;
+      justify-content: center;
+      padding: 0;
+      border-color: transparent;
+    }
+    > span:not(:first-child),
+    > svg {
+      display: none;
+    }
+  }
+  @media (pointer: coarse) {
+    && {
+      min-height: 44px;
+    }
   }
 `
 
@@ -4238,6 +4364,40 @@ export const MailBodyRow = styled.div`
   /* The docked compose window anchors here: its bottom: 0 is exactly the
      top of the status bar, whatever height that bar happens to have. */
   position: relative;
+
+  /* The mobile nav drawer slides over from here; nothing may push past the
+     right edge of a 390px screen. */
+  @media (max-width: 768px) {
+    overflow: hidden;
+  }
+`
+
+/**
+ * The dimmed layer behind the open mobile nav drawer: a tap anywhere on it
+ * closes the drawer. Never rendered above 768px.
+ */
+export const NavDrawerBackdrop = styled.div`
+  display: none;
+
+  @media (max-width: 768px) {
+    position: absolute;
+    inset: 0;
+    z-index: 59;
+    display: block;
+    background: color-mix(in srgb, #0f172a 34%, transparent);
+    -webkit-tap-highlight-color: transparent;
+    animation: puremail-nav-backdrop-in 180ms ease-out;
+  }
+
+  @keyframes puremail-nav-backdrop-in {
+    from {
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+  }
 `
 
 /**
@@ -4252,9 +4412,13 @@ export const MailStatusBar = styled.div.attrs(chrome('meta'))`
   flex: none;
   display: flex;
   align-items: center;
-  padding: 6px var(--pure-chrome-inset);
   border-top: 1px solid var(--pure-chrome-line);
   background: var(--pure-chrome-bar);
+
+  /* Never flush on the window edge, whatever the chrome inset resolves to. */
+  && {
+    padding: 6px max(16px, var(--pure-chrome-inset, 16px));
+  }
 `
 
 /** The 232px navigation rail. */
@@ -4262,6 +4426,51 @@ export const MailStatusBar = styled.div.attrs(chrome('meta'))`
 export const NavRail = styled.nav.attrs(chrome('sidebar'))`
   gap: 2px;
   padding: 10px 0;
+
+  /* Row icons match the toolbar's refinement: a crisp 16px at a 1.75 stroke,
+     not the heavier default 2px lucide stroke. */
+  && [data-chrome='row'] > svg {
+    width: 16px;
+    height: 16px;
+    stroke-width: 1.75;
+  }
+
+  /* Below 768px the rail leaves the layout and becomes a slide-over drawer:
+     off-canvas (and out of the tab order) until the top bar's toggle opens it. */
+  @media (max-width: 768px) {
+    && {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      z-index: 60;
+      flex: none;
+      width: min(304px, 86vw);
+      max-width: 86vw;
+      /* Solid under the chrome's colour: a frosted rail must not show the list through it. */
+      background:
+        linear-gradient(var(--pure-chrome-sidebar), var(--pure-chrome-sidebar)),
+        var(--platform-colors-surface, var(--platform-colors-bg, #ffffff));
+      box-shadow: 0 18px 48px color-mix(in srgb, #0f172a 24%, transparent);
+      overscroll-behavior: contain;
+      transform: translateX(-100%);
+      visibility: hidden;
+      transition:
+        transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1),
+        visibility 0s linear 220ms;
+    }
+    &&[data-mobile-open] {
+      transform: none;
+      visibility: visible;
+      transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+  }
+  @media (max-width: 768px) and (prefers-reduced-motion: reduce) {
+    &&,
+    &&[data-mobile-open] {
+      transition: none;
+    }
+  }
 `
 
 /** THE one accent-filled button. */
@@ -4285,8 +4494,9 @@ export const NavComposeButton = styled.button`
   padding: 0 14px;
 
   svg {
-    width: var(--pure-chrome-icon);
-    height: var(--pure-chrome-icon);
+    width: 16px;
+    height: 16px;
+    stroke-width: 1.75;
   }
 
   && {
@@ -4295,11 +4505,23 @@ export const NavComposeButton = styled.button`
     height: var(--pure-chrome-field-height);
     font-size: var(--pure-chrome-ui-size);
   }
+
+  @media (max-width: 768px), (pointer: coarse) {
+    && {
+      height: 44px;
+    }
+  }
 `
 
 /** One sidebar row; \`aria-current\` marks the active one for the chrome. */
 export const NavRailItem = styled.button.attrs(chrome('row'))<{ $active?: boolean }>`
   flex: none;
+
+  @media (max-width: 768px), (pointer: coarse) {
+    && {
+      height: 44px;
+    }
+  }
 `
 
 export const NavRailCount = styled.span.attrs(chrome('meta'))<{ $accent?: boolean }>`
@@ -4320,6 +4542,8 @@ export const NavRailSectionTitle = styled.div.attrs(chrome('section-label'))`
   flex: none;
   /* A plain heading in the sans, not the shared tracked capitals. */
   && { font-family: var(--platform-typography-font-family); font-size: 12px; font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--platform-colors-text-secondary); }
+  /* Inset to the rows' icon edge (10px row margin + 12px row padding), never flush on the rail's edge. */
+  && { padding: 14px 22px 6px; }
 `
 
 export const NavRailLabelDot = styled.span<{ $color?: string }>`
@@ -4352,6 +4576,16 @@ export const ListHeaderBar = styled.div.attrs(chrome('toolbar'))`
 
   > * {
     flex: none;
+  }
+
+  /* Room for 44px targets on a phone or under a finger. */
+  @media (max-width: 768px), (pointer: coarse) {
+    && {
+      height: auto;
+      min-height: 48px;
+      gap: 2px;
+      padding: 0 8px;
+    }
   }
 `
 
@@ -4413,10 +4647,23 @@ export const ListIconButton = styled.button.attrs(chrome('toolbar-control'))<{ $
     width: 15px;
     height: 15px;
     flex: none;
+    stroke-width: 1.75;
     animation: ${({ $fetching }) =>
       $fetching ? 'puremail-fetch-spin 900ms linear infinite' : 'none'};
   }
   ${fastTipCss}
+
+  @media (max-width: 768px), (pointer: coarse) {
+    && {
+      min-width: 44px;
+      height: 44px;
+    }
+  }
+  @media (hover: none) {
+    &[aria-label]::after {
+      display: none;
+    }
+  }
 `
 
 /**
@@ -5614,7 +5861,7 @@ export const NavRailSectionHeaderRow = styled.div`
   flex: none;
   align-items: center;
   justify-content: space-between;
-  padding: 6px 10px 2px 14px;
+  padding: 6px 12px 2px 22px;
   gap: 4px;
 `
 

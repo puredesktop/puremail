@@ -94,6 +94,13 @@ export interface MailSidebarProps {
   createMailLabel?: (name: string) => void
   /** Precomputed unscreened sender count for the Screener badge. */
   screenerCount?: number
+  /** Below 768px the rail is a slide-over drawer; true while it is open. */
+  mobileOpen?: boolean
+  /**
+   * Called after any destination is chosen (a row or Compose), so the mobile
+   * drawer can close itself. Section toggles and label creation do not count.
+   */
+  onNavigate?: () => void
 }
 
 const SIDEBAR_COLLAPSE_KEY = 'puremail.sidebar.collapsed.v1'
@@ -173,6 +180,8 @@ export function MailSidebar({
   openRun,
   createMailLabel,
   screenerCount,
+  mobileOpen = false,
+  onNavigate,
 }: MailSidebarProps): React.ReactElement {
   const [collapsedSections, setCollapsedSections] = useState<
     Record<CollapsibleSectionKey, boolean>
@@ -365,8 +374,19 @@ export function MailSidebar({
   }
 
   return (
-    <NavRail aria-label="Mailboxes and views">
-      <NavComposeButton type="button" onClick={openCompose}>
+    <NavRail
+      id="puremail-nav-rail"
+      aria-label="Mailboxes and views"
+      data-mobile-open={mobileOpen ? '' : undefined}
+      onClick={event => {
+        // One delegated close for every destination: each row is a nav
+        // choice, so the mobile drawer gets out of the way once it is made.
+        if (!onNavigate) return
+        const target = event.target as Element | null
+        if (target?.closest('[data-chrome="row"], [data-nav-compose]')) onNavigate()
+      }}
+    >
+      <NavComposeButton type="button" data-nav-compose="" onClick={openCompose}>
         <PenLine aria-hidden="true" />
         Compose
       </NavComposeButton>

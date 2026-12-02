@@ -233,13 +233,13 @@ export async function createBootProvider(persistedStore?: MailStore | null): Pro
     if (savedGmail) return gmailBoot(savedGmail.email, `Google connection status is unavailable. Showing saved Gmail; fetch mail to retry. (${message})`)
     return demoBoot(`PureMail could not read the Google connection state. (${message})`)
   }
-  if (status.connected || status.needsReconnect) {
+  if (status?.connected || status?.needsReconnect) {
     return gmailBoot(status.email, status.needsReconnect
       ? 'Google access expired or was revoked. Showing saved Gmail; reconnect in Mail settings to resume sync.'
       : undefined)
   }
 
-  if (status.configured) {
+  if (status?.configured) {
     return demoBoot(
       'Google is configured but not signed in. Open Mail settings → Providers and sign in with Google to load your Gmail inbox.',
     )

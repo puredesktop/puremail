@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Columns2,
   List,
+  Menu,
   PanelBottom,
   RefreshCw,
   Rows2,
@@ -52,6 +53,7 @@ import {
   TopAccountAvatar,
   TopAccountChip,
   TopBarIconButton,
+  TopBarNavToggle,
   TopBarSpacer,
   TopSearchField,
   TopSearchInput,
@@ -112,6 +114,12 @@ export interface MailTopBarProps {
   openCalendar?: () => void
   openSettings: () => void
   openRecovery?: () => void
+  /**
+   * Below 768px the mailbox rail is a slide-over drawer; this opens/closes it.
+   * The toggle renders only when this is provided, and shows only below 768px.
+   */
+  onToggleNav?: () => void
+  navOpen?: boolean
 }
 
 function accountInitials(account: MailAccount | null): string {
@@ -162,6 +170,8 @@ export function MailTopBar({
   openSettings,
   connectionControl,
   openRecovery,
+  onToggleNav,
+  navOpen = false,
 }: MailTopBarProps): React.ReactElement {
   const [builderOpen, setBuilderOpen] = useState(false)
   const [accountMenuOpen, setAccountMenuOpen] = useState(false)
@@ -405,6 +415,18 @@ export function MailTopBar({
 
   return (
     <TopBarShellStyle>
+      {onToggleNav && (
+        <TopBarNavToggle
+          type="button"
+          aria-label={navOpen ? 'Close mailboxes' : 'Open mailboxes'}
+          aria-expanded={navOpen}
+          aria-controls="puremail-nav-rail"
+          data-nav-toggle=""
+          onClick={onToggleNav}
+        >
+          {navOpen ? <X aria-hidden="true" /> : <Menu aria-hidden="true" />}
+        </TopBarNavToggle>
+      )}
       {/* No wordmark here: the shell's identity header above already carries
           the tinted PureMail brand — the office-family rule is one brand per
           window, worn by the shell. */}
@@ -702,6 +724,7 @@ export function MailTopBar({
           type="button"
           aria-label="Open PureCalendar beside Mail"
           title="Open PureCalendar beside Mail"
+          data-mobile-hide=""
           onClick={openCalendar}
         >
           <CalendarDays aria-hidden="true" />
@@ -720,6 +743,7 @@ export function MailTopBar({
       <TopBarIconButton
         type="button"
         aria-pressed={density === 'comfortable'}
+        data-mobile-hide=""
         aria-label={
           density === 'compact'
             ? 'Use comfortable row height'
@@ -736,7 +760,7 @@ export function MailTopBar({
         )}
       </TopBarIconButton>
       {readingPaneLayout && setReadingPaneLayout && (
-        <LayoutSwitcherGroup role="group" aria-label="Reading pane layout">
+        <LayoutSwitcherGroup role="group" aria-label="Reading pane layout" data-mobile-hide="">
           <LayoutSwitcherBtn
             type="button"
             $active={readingPaneLayout === 'list-only'}
@@ -774,6 +798,7 @@ export function MailTopBar({
           type="button"
           aria-label="Focus triage mode"
           title="Focus triage mode"
+          data-narrow-hide=""
           onClick={onOpenFocusTriage}
         >
           <Zap aria-hidden="true" />

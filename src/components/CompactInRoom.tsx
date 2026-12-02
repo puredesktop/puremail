@@ -70,20 +70,29 @@ export const CompactInRoomStyle = createGlobalStyle`
     --page-shadow: none;
   }
 
-  /* White ground, as the room's paper. Dark mode keeps the theme's own ground. */
+  /* One flat ground, as the room's paper: the theme's surface, so a surface palette (Sepia, Slate…) shows through,
+     with white only as the last fallback. Dark mode keeps the theme's own ground.
+     --puremail-room-paper is read, never set, here: a palette rule below can set it without fighting specificity. */
   :root:not([data-platform-theme='dark']) ${MailFrame}[data-compact-in-room] {
-    --canvas: #ffffff;
-    --glass-panel: #ffffff;
-    --pure-page: #ffffff;
-    --pure-chrome-bar: #ffffff;
-    --pure-chrome-well: #ffffff;
-    --pure-chrome-sidebar: #ffffff;
-    --puremail-pane-bg: #ffffff;
-    --puremail-pane-header-bg: #ffffff;
-    --puremail-reader-bg: #ffffff;
-    --puremail-message-bg: #ffffff;
-    --puremail-empty-surface: #ffffff;
-    background: #ffffff;
+    --canvas: var(--puremail-room-paper, var(--ps-surface, var(--platform-colors-surface, #ffffff)));
+    --glass-panel: var(--puremail-room-paper, var(--ps-surface, var(--platform-colors-surface, #ffffff)));
+    --pure-page: var(--puremail-room-paper, var(--ps-surface, var(--platform-colors-surface, #ffffff)));
+    --pure-chrome-bar: var(--puremail-room-paper, var(--ps-surface, var(--platform-colors-surface, #ffffff)));
+    --pure-chrome-well: var(--puremail-room-paper, var(--ps-surface, var(--platform-colors-surface, #ffffff)));
+    --pure-chrome-sidebar: var(--puremail-room-paper, var(--ps-surface, var(--platform-colors-surface, #ffffff)));
+    --puremail-pane-bg: var(--puremail-room-paper, var(--ps-surface, var(--platform-colors-surface, #ffffff)));
+    --puremail-pane-header-bg: var(--puremail-room-paper, var(--ps-surface, var(--platform-colors-surface, #ffffff)));
+    --puremail-reader-bg: var(--puremail-room-paper, var(--ps-surface, var(--platform-colors-surface, #ffffff)));
+    --puremail-message-bg: var(--puremail-room-paper, var(--ps-surface, var(--platform-colors-surface, #ffffff)));
+    --puremail-empty-surface: var(--puremail-room-paper, var(--ps-surface, var(--platform-colors-surface, #ffffff)));
+    background: var(--puremail-room-paper, var(--ps-surface, var(--platform-colors-surface, #ffffff)));
+  }
+
+  /* Sepia: the warm paper and its own warm hairline, never the cool greys of the held look below. */
+  [data-platform-surface-palette='sepia'] ${MailFrame}[data-compact-in-room] {
+    --puremail-room-paper: var(--ps-surface, var(--platform-colors-surface, #fcf8ef));
+    --puremail-room-line: var(--platform-colors-border, #e7dcc4);
+    --puremail-room-hover: color-mix(in srgb, var(--platform-colors-text, #33260f) 5%, var(--puremail-room-paper));
   }
 
   /* The held look: calm enterprise, one muted accent, hairlines, sans throughout. Navy replaces the app's brand colour for
@@ -92,8 +101,8 @@ export const CompactInRoomStyle = createGlobalStyle`
     --pure-chrome-accent: #1f3a5f;
     --pure-chrome-on-accent: #ffffff;
     --puremail-accent: #2f5d8c;
-    --pure-chrome-line: #dde1e7;
-    --pure-chrome-hover: #f5f6f8;
+    --pure-chrome-line: var(--puremail-room-line, #dde1e7);
+    --pure-chrome-hover: var(--puremail-room-hover, #f5f6f8);
   }
 
   /* Reading a thread: the state line is plain sans, not an uppercase tag and monospace figures. */
@@ -134,14 +143,14 @@ export const CompactInRoomStyle = createGlobalStyle`
   [data-compact-in-room] ${ReaderSenderReply} {
     height: 28px;
     margin-left: 0;
-    border: 1px solid #cdd1d7;
-    background: #ffffff;
+    border: 1px solid var(--puremail-room-line, #cdd1d7);
+    background: var(--puremail-message-bg, #ffffff);
     color: var(--platform-colors-text);
     font-size: 12px;
     font-weight: 500;
   }
   [data-compact-in-room] ${ReaderSenderReply}:hover {
-    background: #f5f6f8;
+    background: var(--pure-chrome-hover, #f5f6f8);
     filter: none;
   }
   [data-compact-in-room] ${ReaderToolbarButton} {

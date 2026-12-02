@@ -118,3 +118,13 @@ it('falls back to disk settings after corrupt browser settings without logging t
   expect(JSON.stringify(warn.mock.calls)).not.toContain('sensitive-fixture')
  } finally { warn.mockRestore() }
 })
+
+it('falls back cleanly to demo boot when Google credential status returns null or undefined', async () => {
+ google.mockResolvedValueOnce(null as never)
+ const nullBoot = await createBootProvider(null)
+ expect(nullBoot.source).toBe('demo')
+
+ google.mockResolvedValueOnce(undefined as never)
+ const undefBoot = await createBootProvider(null)
+ expect(undefBoot.source).toBe('demo')
+})

@@ -112,6 +112,7 @@ import { PUREMAIL_LOCAL_SETTINGS_KEY } from '../hooks/usePureMailBoot'
 import { useDraftProviderSync } from '../hooks/useDraftProviderSync'
 import { useCompactInRoom, useRestoreWholeScroll, useRoomSlot } from '../hooks/useCompactInRoom'
 import { useExecutiveMailShare } from '../hooks/useExecutiveMailShare'
+import { useNarrowViewport } from '../hooks/useNarrowViewport'
 import { useMailHubIntegration } from '../hooks/useMailHubIntegration'
 import type { StagedMailDraft } from '@purescience/platform-ui/bridge/mailHub'
 import { formatSourceAppLabel, hubDraftToComposeFields } from '../lib/mailHubSync'
@@ -323,6 +324,7 @@ import {
   Meta,
   MailFrame,
   MailBodyRow,
+  NavDrawerBackdrop,
   MailStatusBar,
   ContentColumn,
   FilterChipRow,
@@ -649,6 +651,39 @@ export function PureMailShell({
   const [readingPaneLayout, setReadingPaneLayout] = useState<ReadingPaneLayout>(
     initialLayout.readingPaneLayout ?? 'list-only',
   )
+  // Below 768px the rail is a slide-over drawer and split panes cannot fit:
+  // the saved layout is kept, but the phone always shows list OR reader.
+  const narrowViewport = useNarrowViewport()
+  const [mobileNavOpen, setMobileNavOpen] = useState(false)
+  useEffect(() => {
+    if (!narrowViewport) setMobileNavOpen(false)
+  }, [narrowViewport])
+  useEffect(() => {
+    if (!mobileNavOpen) return
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      // Capture phase, so the shell's own Escape (leave the reader, clear a
+      // selection) does not also fire behind the drawer.
+      event.preventDefault()
+      event.stopPropagation()
+      setMobileNavOpen(false)
+      document.querySelector<HTMLElement>('[data-nav-toggle]')?.focus()
+    }
+    window.addEventListener('keydown', onKey, true)
+    // Move focus into the drawer so keyboard and screen-reader users land in it.
+    const frame = window.requestAnimationFrame(() => {
+      document
+        .querySelector<HTMLElement>('#puremail-nav-rail button')
+        ?.focus({ preventScroll: true })
+    })
+    return () => {
+      window.removeEventListener('keydown', onKey, true)
+      window.cancelAnimationFrame(frame)
+    }
+  }, [mobileNavOpen])
+  const effectiveReadingPaneLayout: ReadingPaneLayout = narrowViewport
+    ? 'list-only'
+    : readingPaneLayout
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
   const [commandPaletteInitialQuery, setCommandPaletteInitialQuery] = useState('')
   const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false)
@@ -1324,14 +1359,14 @@ export function PureMailShell({
       )
       return filteredThreads[idx] ?? null
     }
-    const splitOpen = !compactInRoom && readingPaneLayout !== 'list-only'
+    const splitOpen = !compactInRoom && effectiveReadingPaneLayout !== 'list-only'
     return splitOpen || reading ? selectedThread : null
   }, [
     focusTriageOpen,
     focusTriageIndex,
     filteredThreads,
     compactInRoom,
-    readingPaneLayout,
+    effectiveReadingPaneLayout,
     reading,
     selectedThread,
   ])
@@ -5800,8 +5835,10 @@ export function PureMailShell({
       mailFetchDisabled={!providerBacked}
       density={density}
       setDensity={setDensity}
-      readingPaneLayout={compactInRoom ? undefined : readingPaneLayout}
-      setReadingPaneLayout={compactInRoom ? undefined : setReadingPaneLayout}
+      readingPaneLayout={compactInRoom || narrowViewport ? undefined : readingPaneLayout}
+      setReadingPaneLayout={compactInRoom || narrowViewport ? undefined : setReadingPaneLayout}
+      onToggleNav={compactInRoom ? undefined : () => setMobileNavOpen(open => !open)}
+      navOpen={mobileNavOpen}
       onOpenFocusTriage={compactInRoom ? undefined : openFocusTriage}
       onOpenCommandPalette={
         compactInRoom
@@ -5823,7 +5860,7 @@ export function PureMailShell({
       openRecovery={openMailRecovery}
     />
   )
-  const isSplitLayout = !compactInRoom && readingPaneLayout !== 'list-only'
+  const isSplitLayout = !compactInRoom && effectiveReadingPaneLayout !== 'list-only'
   /* In split layout the top bar stays permanently docked above both panes. */
   const readerHoldsTopBar = !isSplitLayout && readingActive && composeMode !== 'full'
 
@@ -6264,7 +6301,16 @@ export function PureMailShell({
           openContext={() => openRoomBox('context')}
           createMailLabel={createMailLabel}
           screenerCount={unscreenedSenders.length}
+          mobileOpen={mobileNavOpen && !compactInRoom}
+          onNavigate={() => setMobileNavOpen(false)}
         />
+        {mobileNavOpen && !compactInRoom && (
+          <NavDrawerBackdrop
+            aria-hidden="true"
+            data-nav-backdrop=""
+            onClick={() => setMobileNavOpen(false)}
+          />
+        )}
 
         {/* Region 3. List, Reader, or Split-Pane Workspace; compose/runs/room replace while active. */}
         <ContentColumn>
