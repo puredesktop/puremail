@@ -20,6 +20,7 @@ import {
   Search,
   Send,
   Shield,
+  Sparkles,
   Star,
   Timer,
   Trash2,
@@ -94,6 +95,10 @@ export interface MailSidebarProps {
   createMailLabel?: (name: string) => void
   /** Precomputed unscreened sender count for the Screener badge. */
   screenerCount?: number
+  /** Opens the 2-Min Morning Triage Proposal Deck. */
+  onOpenMorningTriage?: () => void
+  morningTriageCount?: number
+  morningTriageActive?: boolean
   /** Below 768px the rail is a slide-over drawer; true while it is open. */
   mobileOpen?: boolean
   /**
@@ -180,6 +185,9 @@ export function MailSidebar({
   openRun,
   createMailLabel,
   screenerCount,
+  onOpenMorningTriage,
+  morningTriageCount = 0,
+  morningTriageActive = false,
   mobileOpen = false,
   onNavigate,
 }: MailSidebarProps): React.ReactElement {
@@ -426,6 +434,21 @@ export function MailSidebar({
       {/* Smart Views */}
       <NavRailGroupDivider aria-hidden="true" />
       <NavRailSectionTitle>Smart Views</NavRailSectionTitle>
+      {onOpenMorningTriage && (
+        <NavRailItem
+          type="button"
+          $active={morningTriageActive}
+          aria-current={morningTriageActive ? 'true' : undefined}
+          onClick={onOpenMorningTriage}
+          title="2-Min Morning Triage Proposal Deck"
+        >
+          <Sparkles aria-hidden="true" />
+          Morning Triage
+          {morningTriageCount > 0 && (
+            <NavRailCount $accent>{morningTriageCount}</NavRailCount>
+          )}
+        </NavRailItem>
+      )}
       {store.settings.screenerEnabled !== false &&
         specialRow(
           'screener',

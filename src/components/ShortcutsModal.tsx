@@ -24,6 +24,7 @@ const LEFT_SECTIONS: readonly ShortcutSectionSpec[] = [
     rows: [
       { label: 'Older thread', keys: ['J'] },
       { label: 'Newer thread', keys: ['K'] },
+      { label: 'Switch split inbox tab', keys: ['[', ']'], separator: 'or' },
       { label: 'Open thread', keys: ['O', 'Enter'], separator: 'or' },
       { label: 'Back / Close', keys: ['Esc'] },
       { label: 'Search mail', keys: ['/'] },

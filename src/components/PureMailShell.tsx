@@ -42,6 +42,7 @@ import {
   Send,
   Settings,
   Shield,
+  Sparkles,
   Star,
   Tag,
   Trash2,
@@ -371,6 +372,33 @@ import { CommandPalette, type CommandPaletteItem } from './CommandPalette'
 import { ShortcutsModal } from './ShortcutsModal'
 import { ScreenerQueue } from './ScreenerQueue'
 import { TriageFocusMode } from './TriageFocusMode'
+import { SplitInboxBar } from './SplitInboxBar'
+import {
+  MorningTriageDeck,
+  type MorningTriageUndoSummary,
+} from './MorningTriageDeck'
+import {
+  classifyThreadsForSplitInbox,
+  computeSplitTabCounts,
+  filterThreadsBySplitTab,
+  getSplitTabs,
+  nextSplitTabId,
+  readSplitInboxConfig,
+  saveSplitInboxConfig,
+  type SplitInboxConfig,
+  type SplitTabId,
+} from '../lib/splitInbox'
+import {
+  buildLocalReplyDraftSeed,
+  buildMorningTriageDeck,
+  buildPureCalendarProposal,
+  buildPureTasksProposal,
+  emitCrossAppProposal,
+  readCrossAppProposals,
+  revokeCrossAppProposal,
+  type CrossAppProposal,
+  type MorningTriageCard,
+} from '../lib/morningTriage'
 import {
   ThreadListEmptyState,
   type ThreadListEmptyVariant,
@@ -648,6 +676,24 @@ export function PureMailShell({
   const [systemNoticeDismissed, setSystemNoticeDismissed] = useState(false)
   const [taskMode, setTaskMode] = useState<TaskMode>(initialLayout.taskMode)
   const [listFilter, setListFilter] = useRoomSlot<MailListFilterId>(compactInRoom, 'all', 'all')
+  const [splitInboxConfig, setSplitInboxConfig] = useState<SplitInboxConfig>(readSplitInboxConfig)
+  const [activeSplitTab, setActiveSplitTab] = useRoomSlot<SplitTabId>(compactInRoom, 'all', 'all')
+  const [morningTriageOpen, setMorningTriageOpen] = useState(false)
+  const [morningProposals, setMorningProposals] = useState<CrossAppProposal[]>(readCrossAppProposals)
+  const [morningSessionStats, setMorningSessionStats] = useState({
+    archived: 0,
+    deferred: 0,
+    drafts: 0,
+    tasks: 0,
+    calendar: 0,
+  })
+  const [morningUndoStack, setMorningUndoStack] = useState<
+    Array<MorningTriageUndoSummary & { undo: () => void }>
+  >([])
+  const updateSplitInboxConfig = useCallback((next: SplitInboxConfig) => {
+    const saved = saveSplitInboxConfig(next)
+    setSplitInboxConfig(saved)
+  }, [])
   const [density, setDensity] = useState<MailDensity>(initialLayout.density)
   const [readingPaneLayout, setReadingPaneLayout] = useState<ReadingPaneLayout>(
     initialLayout.readingPaneLayout ?? 'list-only',
@@ -712,6 +758,7 @@ export function PureMailShell({
   useEffect(() => {
     setSnoozeShortcutOpen(false)
     setFocusTriageOpen(false)
+    setMorningTriageOpen(false)
   }, [selectedAccountId])
   const taskDrawerBodyRef = useRef<HTMLDivElement | null>(null)
   /**
@@ -1248,9 +1295,56 @@ export function PureMailShell({
   // The chips narrow what the mailbox query already returned, so a chip's
   // count and the rows on screen come from the same list.
   const unreadIds = useMemo(() => unreadThreadIds(store), [store])
+  const splitTabs = useMemo(() => getSplitTabs(splitInboxConfig), [splitInboxConfig])
+  const splitClassifications = useMemo(
+    () => classifyThreadsForSplitInbox(queryResult.threads, store, splitInboxConfig),
+    [queryResult.threads, store, splitInboxConfig],
+  )
+  const splitTabCounts = useMemo(
+    () =>
+      computeSplitTabCounts(
+        queryResult.threads,
+        unreadIds,
+        store,
+        splitInboxConfig,
+        splitClassifications,
+      ),
+    [queryResult.threads, unreadIds, store, splitInboxConfig, splitClassifications],
+  )
+  const splitFilteredThreads = useMemo(
+    () =>
+      filterThreadsBySplitTab(
+        queryResult.threads,
+        activeSplitTab,
+        store,
+        splitInboxConfig,
+        splitClassifications,
+      ),
+    [queryResult.threads, activeSplitTab, store, splitInboxConfig, splitClassifications],
+  )
   const filteredThreads = useMemo(
-    () => filterThreadsByListFilter(queryResult.threads, listFilter, unreadIds, store),
-    [queryResult.threads, listFilter, unreadIds, store],
+    () => filterThreadsByListFilter(splitFilteredThreads, listFilter, unreadIds, store),
+    [splitFilteredThreads, listFilter, unreadIds, store],
+  )
+  // Reconcile selection & bulk checkboxes when switching split tabs so keyboard
+  // shortcuts (E, #, H, R) and bulk toolbar actions never target hidden mail.
+  const prevSplitTabRef = useRef<SplitTabId>(activeSplitTab)
+  useEffect(() => {
+    if (prevSplitTabRef.current === activeSplitTab) return
+    prevSplitTabRef.current = activeSplitTab
+    const visibleIds = new Set(filteredThreads.map(thread => thread.id))
+    setCheckedThreadIds(current => {
+      const kept = current.filter(id => visibleIds.has(id))
+      return kept.length === current.length ? current : kept
+    })
+    if (selectedThreadId && !visibleIds.has(selectedThreadId)) {
+      setSelectedThreadId(filteredThreads[0]?.id ?? '')
+      setFocusedMessageId(null)
+    }
+  }, [activeSplitTab, filteredThreads, selectedThreadId])
+  const morningTriageCards = useMemo(
+    () => buildMorningTriageDeck(store, selectedAccount?.id, splitInboxConfig),
+    [store, selectedAccount?.id, splitInboxConfig],
   )
   const unreadInView = useMemo(
     () => filteredThreads.filter(thread => unreadIds.has(thread.id)).length,
@@ -1280,7 +1374,7 @@ export function PureMailShell({
         threadsWithAttachments.add(msg.threadId)
       }
     }
-    for (const thread of queryResult.threads) {
+    for (const thread of splitFilteredThreads) {
       counts.all += 1
       if (unreadIds.has(thread.id)) counts.unread += 1
       if (thread.priority === 'high') counts.priority += 1
@@ -1297,7 +1391,7 @@ export function PureMailShell({
       }
     }
     return counts
-  }, [queryResult.threads, unreadIds, store])
+  }, [splitFilteredThreads, unreadIds, store])
   /** Where the selected thread sits in the list the `n of N` counter reports. */
   const threadPosition = useMemo(() => {
     const index = filteredThreads.findIndex(
@@ -1306,10 +1400,10 @@ export function PureMailShell({
     return index === -1 ? 0 : index + 1
   }, [filteredThreads, selectedThreadId])
   const filteredThreadEntries = useMemo(() => {
-    if (listFilter === 'all') return queryResult.entries
+    if (listFilter === 'all' && activeSplitTab === 'all') return queryResult.entries
     const keep = new Set(filteredThreads.map(thread => thread.id))
     return queryResult.entries.filter(entry => keep.has(entry.thread.id))
-  }, [queryResult.entries, filteredThreads, listFilter])
+  }, [queryResult.entries, filteredThreads, listFilter, activeSplitTab])
 
   const unsubscribeCandidates = useMemo(
     () =>
@@ -5299,6 +5393,7 @@ export function PureMailShell({
         commandPaletteOpen ||
         shortcutsModalOpen ||
         focusTriageOpen ||
+        morningTriageOpen ||
         snoozeShortcutOpen ||
         searchFilterSeedQuery !== null ||
         attachmentPreview !== null ||
@@ -5351,6 +5446,12 @@ export function PureMailShell({
         }
         if (event.key.toLowerCase() === 'g' && !event.shiftKey) {
           gChordArmedAtRef.current = now
+          return
+        }
+        if ((event.key === '[' || event.key === ']') && !event.shiftKey) {
+          event.preventDefault()
+          const delta = event.key === '[' ? -1 : 1
+          setActiveSplitTab(current => nextSplitTabId(splitTabs, current, delta))
           return
         }
       }
@@ -5471,6 +5572,279 @@ export function PureMailShell({
     setFocusTriageOpen(true)
   }
 
+  const openMorningTriage = (): void => {
+    setMobileNavOpen(false)
+    if (morningTriageOpen) return
+    setMorningSessionStats({
+      archived: 0,
+      deferred: 0,
+      drafts: 0,
+      tasks: 0,
+      calendar: 0,
+    })
+    setMorningUndoStack([])
+    setMorningProposals(readCrossAppProposals())
+    setMorningTriageOpen(true)
+  }
+
+  const handleMorningArchive = (card: MorningTriageCard): void => {
+    runTriageAction([card.thread.id], { type: 'archive' })
+    const triageUndo = lastUndoRef.current
+    setMorningSessionStats(s => ({ ...s, archived: s.archived + 1 }))
+    setMorningUndoStack(stack => [
+      ...stack,
+      {
+        id: `undo_archive_${card.thread.id}_${Date.now()}`,
+        kind: 'archive',
+        threadId: card.thread.id,
+        label: `Archive “${card.thread.subject}”`,
+        undo: () => {
+          if (triageUndo) {
+            triageUndo()
+          } else {
+            setStore(current => unarchiveThread(current, card.thread.id))
+            if (activeProvider !== 'demo' && mailProviderRef.current?.unarchiveThread) {
+              void mailProviderRef.current.unarchiveThread(card.thread.id).catch(() => {})
+            }
+          }
+          setMorningSessionStats(s => ({ ...s, archived: Math.max(0, s.archived - 1) }))
+        },
+      },
+    ])
+  }
+
+  const handleMorningDefer = (
+    card: MorningTriageCard,
+    iso: string,
+    label: string,
+  ): void => {
+    runTriageAction([card.thread.id], { type: 'snooze', snoozedUntil: iso })
+    const triageUndo = lastUndoRef.current
+    setMorningSessionStats(s => ({ ...s, deferred: s.deferred + 1 }))
+    setMorningUndoStack(stack => [
+      ...stack,
+      {
+        id: `undo_defer_${card.thread.id}_${Date.now()}`,
+        kind: 'defer',
+        threadId: card.thread.id,
+        label: `Defer “${card.thread.subject}” (${label})`,
+        undo: () => {
+          if (triageUndo) {
+            triageUndo()
+          } else {
+            setStore(current => unsnoozeThread(current, card.thread.id))
+          }
+          setMorningSessionStats(s => ({ ...s, deferred: Math.max(0, s.deferred - 1) }))
+        },
+      },
+    ])
+  }
+
+  const handleMorningSaveDraft = (
+    card: MorningTriageCard,
+    draftBody: string,
+    openInComposer: boolean,
+  ): boolean => {
+    const existing = card.existingDraft
+      ? storeRef.current.drafts.find(d => d.id === card.existingDraft?.id) ?? null
+      : null
+    if (existing) {
+      const blocked = draftEditBlock(storeRef.current, existing.id)
+      if (blocked) {
+        showToast(blocked)
+        return false
+      }
+    }
+    const seed = buildLocalReplyDraftSeed(card, storeRef.current)
+    const nowIso = new Date().toISOString()
+    const draftId = existing?.id ?? `draft_morning_${card.thread.id}_${Date.now()}`
+    const prevBody = existing?.body
+    const prevBodyHtml = existing?.bodyHtml
+    const prevUpdatedAt = existing?.updatedAt
+    const nextBodyHtml = plainTextToComposeHtml(draftBody)
+    const createdDraft: Draft | null = existing
+      ? null
+      : {
+          id: draftId,
+          threadId: card.thread.id,
+          to: seed.to,
+          cc: seed.cc,
+          subject: seed.subject,
+          body: draftBody,
+          bodyHtml: nextBodyHtml,
+          attachments: [],
+          updatedAt: nowIso,
+          syncState: 'pending',
+          source: 'manual',
+          draftKind: 'manual',
+          sourceMessageId: seed.sourceMessageId,
+        }
+
+    setStore(current => {
+      if (existing) {
+        return {
+          ...current,
+          drafts: current.drafts.map(draft =>
+            draft.id === existing.id
+              ? {
+                  ...draft,
+                  body: draftBody,
+                  bodyHtml: nextBodyHtml,
+                  syncState: 'pending',
+                  updatedAt: nowIso,
+                }
+              : draft,
+          ),
+        }
+      }
+      return {
+        ...current,
+        drafts: [...current.drafts, createdDraft!],
+      }
+    })
+    setMorningSessionStats(s => ({ ...s, drafts: s.drafts + 1 }))
+    setMorningUndoStack(stack => [
+      ...stack,
+      {
+        id: `undo_draft_${draftId}_${Date.now()}`,
+        kind: 'draft_reply',
+        threadId: card.thread.id,
+        label: `Local draft for “${card.thread.subject}”`,
+        undo: () => {
+          if (existing) {
+            setStore(current => ({
+              ...current,
+              drafts: current.drafts.map(draft =>
+                draft.id === existing.id
+                  ? {
+                      ...draft,
+                      body: prevBody ?? draft.body,
+                      bodyHtml: prevBodyHtml,
+                      syncState: 'pending',
+                      updatedAt: prevUpdatedAt ?? draft.updatedAt,
+                    }
+                  : draft,
+              ),
+            }))
+          } else {
+            const latestCreated =
+              storeRef.current.drafts.find(draft => draft.id === draftId) ??
+              createdDraft
+            recordDraftDiscard(draftId)
+            setStore(current =>
+              pruneOrphanedDraftThreads({
+                ...current,
+                drafts: current.drafts.filter(draft => draft.id !== draftId),
+              }),
+            )
+            if (latestCreated) forgetDraft(latestCreated)
+          }
+          setMorningSessionStats(s => ({ ...s, drafts: Math.max(0, s.drafts - 1) }))
+        },
+      },
+    ])
+    if (openInComposer) {
+      setMorningTriageOpen(false)
+      openThread(card.thread.id)
+      setPendingFocusReplyThreadId(card.thread.id)
+    }
+    return true
+  }
+
+  const handleMorningSendTask = (card: MorningTriageCard): void => {
+    if (
+      morningProposals.some(
+        p => p.kind === 'puretasks' && p.sourceThreadId === card.thread.id,
+      )
+    ) {
+      return
+    }
+    const baseProposal = buildPureTasksProposal(card)
+    const task = createTaskFromThread(card.thread, baseProposal.title)
+    const proposal = { ...baseProposal, linkedTaskId: task.id }
+    const nextProposals = emitCrossAppProposal(proposal)
+    setMorningProposals(nextProposals)
+    setStore(current => ({ ...current, tasks: [...current.tasks, task] }))
+    setMorningSessionStats(s => ({ ...s, tasks: s.tasks + 1 }))
+    setMorningUndoStack(stack => [
+      ...stack,
+      {
+        id: `undo_task_${proposal.id}`,
+        kind: 'puretasks',
+        threadId: card.thread.id,
+        label: `PureTasks proposal “${proposal.title}”`,
+        undo: () => {
+          setMorningProposals(revokeCrossAppProposal(proposal.id))
+          setStore(current => ({
+            ...current,
+            tasks: current.tasks.filter(item => item.id !== task.id),
+          }))
+          setMorningSessionStats(s => ({ ...s, tasks: Math.max(0, s.tasks - 1) }))
+        },
+      },
+    ])
+  }
+
+  const handleMorningSendCalendar = (card: MorningTriageCard): void => {
+    if (
+      morningProposals.some(
+        p => p.kind === 'purecalendar' && p.sourceThreadId === card.thread.id,
+      )
+    ) {
+      return
+    }
+    const proposal = buildPureCalendarProposal(card)
+    const nextProposals = emitCrossAppProposal(proposal)
+    setMorningProposals(nextProposals)
+    setMorningSessionStats(s => ({ ...s, calendar: s.calendar + 1 }))
+    setMorningUndoStack(stack => [
+      ...stack,
+      {
+        id: `undo_cal_${proposal.id}`,
+        kind: 'purecalendar',
+        threadId: card.thread.id,
+        label: `PureCalendar proposal “${proposal.title}”`,
+        undo: () => {
+          setMorningProposals(revokeCrossAppProposal(proposal.id))
+          setMorningSessionStats(s => ({
+            ...s,
+            calendar: Math.max(0, s.calendar - 1),
+          }))
+        },
+      },
+    ])
+  }
+
+  const handleMorningUndoLast = (): void => {
+    const last = morningUndoStack[morningUndoStack.length - 1]
+    if (!last) return
+    setMorningUndoStack(stack => stack.slice(0, -1))
+    last.undo()
+  }
+
+  const handleMorningUndoProposal = (proposalId: string): void => {
+    const matchIndex = morningUndoStack.findIndex(
+      entry =>
+        entry.id === `undo_task_${proposalId}` ||
+        entry.id === `undo_cal_${proposalId}`,
+    )
+    if (matchIndex >= 0) {
+      const entry = morningUndoStack[matchIndex]!
+      setMorningUndoStack(stack => stack.filter((_, idx) => idx !== matchIndex))
+      entry.undo()
+      return
+    }
+    const persisted = morningProposals.find(p => p.id === proposalId)
+    setMorningProposals(revokeCrossAppProposal(proposalId))
+    if (persisted?.kind === 'puretasks' && persisted.linkedTaskId) {
+      const linkedTaskId = persisted.linkedTaskId
+      setStore(current => ({
+        ...current,
+        tasks: current.tasks.filter(item => item.id !== linkedTaskId),
+      }))
+    }
+  }
+
   const commandPaletteItems = useMemo<CommandPaletteItem[]>(() => {
     const items: CommandPaletteItem[] = [
       {
@@ -5480,6 +5854,14 @@ export function PureMailShell({
         shortcut: ['C'],
         icon: <PenLine size={14} />,
         onSelect: () => startNewCompose(),
+      },
+      {
+        id: 'action-morning-triage',
+        label: 'Open 2-Min Morning Triage Proposal Deck',
+        subtitle: `${morningTriageCards.length} prioritized cards ready`,
+        group: 'Actions',
+        icon: <Sparkles size={14} />,
+        onSelect: openMorningTriage,
       },
       {
         id: 'action-focus-triage',
@@ -5843,6 +6225,8 @@ export function PureMailShell({
       setReadingPaneLayout={compactInRoom || narrowViewport ? undefined : setReadingPaneLayout}
       onToggleNav={compactInRoom ? undefined : () => setMobileNavOpen(open => !open)}
       navOpen={mobileNavOpen}
+      onOpenMorningTriage={compactInRoom ? undefined : openMorningTriage}
+      morningTriageCount={morningTriageCards.length}
       onOpenFocusTriage={compactInRoom ? undefined : openFocusTriage}
       onOpenCommandPalette={
         compactInRoom
@@ -6044,6 +6428,20 @@ export function PureMailShell({
         mailFetchIntervalMinutes={mailFetchIntervalMinutes}
         setStore={setStore}
       />
+      {/* Local Split Inbox Tabs: deterministic, customizable, 100% offline. */}
+      {!compactInRoom && (
+        <SplitInboxBar
+          tabs={splitTabs}
+          activeTabId={activeSplitTab}
+          counts={splitTabCounts}
+          config={splitInboxConfig}
+          storeVipSenders={store.vipSenders}
+          morningTriageCount={morningTriageCards.length}
+          onSelectTab={setActiveSplitTab}
+          onUpdateConfig={updateSplitInboxConfig}
+          onOpenMorningTriage={openMorningTriage}
+        />
+      )}
       {/* Always visible: these are the views people switch between
           constantly, so they do not belong inside a menu. */}
       <FilterChipRow aria-label="Thread filters">
@@ -6228,9 +6626,10 @@ export function PureMailShell({
             emptyVariant={emptyVariant}
             currentQuery={currentQuery}
             onClearSearch={
-              emptyVariant === 'search' || listFilter !== 'all'
+              emptyVariant === 'search' || listFilter !== 'all' || activeSplitTab !== 'all'
                 ? () => {
                     setListFilter('all')
+                    setActiveSplitTab('all')
                     navigateToQuery('in:inbox')
                   }
                 : undefined
@@ -6313,6 +6712,9 @@ export function PureMailShell({
           openContext={() => openRoomBox('context')}
           createMailLabel={createMailLabel}
           screenerCount={unscreenedSenders.length}
+          onOpenMorningTriage={compactInRoom ? undefined : openMorningTriage}
+          morningTriageCount={morningTriageCards.length}
+          morningTriageActive={morningTriageOpen}
           mobileOpen={mobileNavOpen && !compactInRoom}
           onNavigate={() => setMobileNavOpen(false)}
         />
@@ -6797,6 +7199,24 @@ export function PureMailShell({
         <ShortcutsModal
           open={shortcutsModalOpen}
           onClose={() => setShortcutsModalOpen(false)}
+        />
+      )}
+      {!compactInRoom && (
+        <MorningTriageDeck
+          open={morningTriageOpen}
+          store={store}
+          cards={morningTriageCards}
+          emittedProposals={morningProposals}
+          undoStack={morningUndoStack}
+          sessionStats={morningSessionStats}
+          onClose={() => setMorningTriageOpen(false)}
+          onArchive={handleMorningArchive}
+          onDefer={handleMorningDefer}
+          onSaveLocalDraft={handleMorningSaveDraft}
+          onSendToPureTasks={handleMorningSendTask}
+          onSendToPureCalendar={handleMorningSendCalendar}
+          onUndoLast={handleMorningUndoLast}
+          onUndoProposal={handleMorningUndoProposal}
         />
       )}
       {!compactInRoom && (

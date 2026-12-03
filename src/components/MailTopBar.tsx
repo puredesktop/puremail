@@ -12,6 +12,7 @@ import {
   Search,
   Settings,
   SlidersHorizontal,
+  Sparkles,
   X,
   Zap,
 } from 'lucide-react'
@@ -108,6 +109,8 @@ export interface MailTopBarProps {
   setDensity: (density: MailDensity) => void
   readingPaneLayout?: ReadingPaneLayout
   setReadingPaneLayout?: (layout: ReadingPaneLayout) => void
+  onOpenMorningTriage?: () => void
+  morningTriageCount?: number
   onOpenFocusTriage?: () => void
   onOpenCommandPalette?: () => void
   onCreateFilterFromSearch?: (query: string) => void
@@ -170,6 +173,8 @@ export function MailTopBar({
   setDensity,
   readingPaneLayout,
   setReadingPaneLayout,
+  onOpenMorningTriage,
+  morningTriageCount = 0,
   onOpenFocusTriage,
   onOpenCommandPalette,
   onCreateFilterFromSearch,
@@ -800,6 +805,22 @@ export function MailTopBar({
             <PanelBottom aria-hidden="true" />
           </LayoutSwitcherBtn>
         </LayoutSwitcherGroup>
+      )}
+      {onOpenMorningTriage && (
+        <TopBarIconButton
+          type="button"
+          aria-label={
+            morningTriageCount > 0
+              ? `2-Min Morning Triage (${morningTriageCount} cards)`
+              : '2-Min Morning Triage'
+          }
+          title="2-Min Morning Triage Proposal Deck"
+          data-mobile-hide=""
+          data-narrow-hide=""
+          onClick={onOpenMorningTriage}
+        >
+          <Sparkles aria-hidden="true" />
+        </TopBarIconButton>
       )}
       {onOpenFocusTriage && (
         <TopBarIconButton
