@@ -112,7 +112,8 @@ import { PUREMAIL_LOCAL_SETTINGS_KEY } from '../hooks/usePureMailBoot'
 import { useDraftProviderSync } from '../hooks/useDraftProviderSync'
 import { useCompactInRoom, useRestoreWholeScroll, useRoomSlot } from '../hooks/useCompactInRoom'
 import { useExecutiveMailShare } from '../hooks/useExecutiveMailShare'
-import { useNarrowViewport } from '../hooks/useNarrowViewport'
+import { useMobileChrome, useNarrowViewport } from '../hooks/useNarrowViewport'
+import { MobileChromeStyle } from './mobileChromeStyles'
 import { useMailHubIntegration } from '../hooks/useMailHubIntegration'
 import type { StagedMailDraft } from '@purescience/platform-ui/bridge/mailHub'
 import { formatSourceAppLabel, hubDraftToComposeFields } from '../lib/mailHubSync'
@@ -653,7 +654,10 @@ export function PureMailShell({
   )
   // Below 768px the rail is a slide-over drawer and split panes cannot fit:
   // the saved layout is kept, but the phone always shows list OR reader.
-  const narrowViewport = useNarrowViewport()
+  // ?embed=mobile (PureMobile) or ≤640px: one bar of chrome (see lib/mobileEmbed).
+  const mobileChrome = useMobileChrome()
+  // Embedded in PureMobile counts as narrow at any width: the host is a phone.
+  const narrowViewport = useNarrowViewport() || mobileChrome.embedded
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   useEffect(() => {
     if (!narrowViewport) setMobileNavOpen(false)
@@ -5858,6 +5862,7 @@ export function PureMailShell({
       }}
       openSettings={() => setMailSettingsOpen(true)}
       openRecovery={openMailRecovery}
+      mobileChrome={mobileChrome.collapsed && !compactInRoom}
     />
   )
   const isSplitLayout = !compactInRoom && effectiveReadingPaneLayout !== 'list-only'
@@ -6252,8 +6257,15 @@ export function PureMailShell({
     composeMode === 'full' || Boolean(runScreen) || Boolean(roomScreen)
 
   return (
-    <MailFrame data-app="mail" data-compact-in-room={compactInRoom ? '' : undefined}>
+    <MailFrame
+      data-app="mail"
+      data-compact-in-room={compactInRoom ? '' : undefined}
+      data-embed={mobileChrome.embedded ? 'mobile' : undefined}
+      data-mobile-chrome={mobileChrome.collapsed && !compactInRoom ? '' : undefined}
+    >
       {compactInRoom && <CompactInRoomStyle />}
+      <MobileChromeStyle />
+
       {!readerHoldsTopBar && mailTopBar}
 
       <MailBodyRow>
@@ -6690,7 +6702,7 @@ export function PureMailShell({
             ) : (
               <ThreadListEmptyState variant="split-placeholder" />
             )
-            if (!isSplitLayout) {
+            if (!isSplitLayout || readingPaneLayout === 'list-only') {
               return readerEl
             }
             return (

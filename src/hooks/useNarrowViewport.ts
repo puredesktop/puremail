@@ -1,7 +1,11 @@
 import { useEffect, useState } from 'react'
+import { collapsesToMobileChrome, isMobileEmbed } from '../lib/mobileEmbed'
 
 /** The width at and below which the rail becomes a drawer and panes never split. Mirrors the CSS breakpoint. */
 export const NARROW_VIEWPORT_QUERY = '(max-width: 768px)'
+
+/** Phone width: one bar of chrome, single-column list, full-screen compose. Mirrors the CSS breakpoint. */
+export const PHONE_VIEWPORT_QUERY = '(max-width: 640px)'
 
 function matches(query: string): boolean {
   return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -24,4 +28,27 @@ export function useNarrowViewport(query: string = NARROW_VIEWPORT_QUERY): boolea
     return () => list.removeEventListener?.('change', update)
   }, [query])
   return narrow
+}
+
+export interface MobileChrome {
+  /** Hosted by PureMobile via `?embed=mobile`. */
+  embedded: boolean
+  /** At or below 640px. */
+  phoneWidth: boolean
+  /** Either of the above: collapse to one bar of chrome. */
+  collapsed: boolean
+}
+
+/**
+ * Whether Mail wears the single-bar phone chrome. The embed flag is read
+ * once (the URL does not change under a mounted app); the width is live.
+ */
+export function useMobileChrome(): MobileChrome {
+  const [embedded] = useState(() => isMobileEmbed())
+  const phoneWidth = useNarrowViewport(PHONE_VIEWPORT_QUERY)
+  return {
+    embedded,
+    phoneWidth,
+    collapsed: collapsesToMobileChrome(embedded, phoneWidth),
+  }
 }

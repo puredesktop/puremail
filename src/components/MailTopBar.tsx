@@ -10,6 +10,7 @@ import {
   Rows2,
   Rows3,
   Search,
+  Settings,
   SlidersHorizontal,
   X,
   Zap,
@@ -120,6 +121,12 @@ export interface MailTopBarProps {
    */
   onToggleNav?: () => void
   navOpen?: boolean
+  /**
+   * Phone chrome (`?embed=mobile` or ≤640px): the shell's identity header —
+   * and with it the shell's Settings gear — is gone, so this bar is the only
+   * one and carries the single Settings control.
+   */
+  mobileChrome?: boolean
 }
 
 function accountInitials(account: MailAccount | null): string {
@@ -172,6 +179,7 @@ export function MailTopBar({
   openRecovery,
   onToggleNav,
   navOpen = false,
+  mobileChrome = false,
 }: MailTopBarProps): React.ReactElement {
   const [builderOpen, setBuilderOpen] = useState(false)
   const [accountMenuOpen, setAccountMenuOpen] = useState(false)
@@ -414,7 +422,7 @@ export function MailTopBar({
   const commandResults = mailCommandsForQuery(queryFreeText)
 
   return (
-    <TopBarShellStyle>
+    <TopBarShellStyle data-mobile-chrome={mobileChrome ? '' : undefined}>
       {onToggleNav && (
         <TopBarNavToggle
           type="button"
@@ -802,6 +810,16 @@ export function MailTopBar({
           onClick={onOpenFocusTriage}
         >
           <Zap aria-hidden="true" />
+        </TopBarIconButton>
+      )}
+      {mobileChrome && (
+        <TopBarIconButton
+          type="button"
+          aria-label="Mail settings"
+          data-mobile-settings=""
+          onClick={openSettings}
+        >
+          <Settings aria-hidden="true" />
         </TopBarIconButton>
       )}
       <BulkMenuWrap ref={accountMenuRef}>

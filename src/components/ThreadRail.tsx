@@ -262,8 +262,17 @@ export function ThreadListToolbar({
       aria-label={
         selectionCount > 0 ? 'Selected thread actions' : 'Thread list'
       }
+      // Phone chrome keys on this: with nothing selected the select-all
+      // controls stay out of the way; with a selection the bulk bar wraps.
+      data-selection={selectionCount > 0 ? 'active' : 'idle'}
+      // Phone chrome hides the whole row until something is selected: the
+      // top bar already carries Refresh and Settings.
+      data-has-selection={selectionCount > 0 ? 'true' : 'false'}
     >
-      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+      <div
+        data-select-controls=""
+        style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}
+      >
         <SquareCheck
           type="button"
           role="checkbox"
@@ -510,6 +519,8 @@ export function ThreadListToolbar({
         <>
           <ListIconButton
             type="button"
+            // The top bar's Fetch-now is the one refresh on a phone.
+            data-duplicate-refresh=""
             $fetching={mailFetching}
             disabled={mailFetchDisabled || mailFetching}
             aria-label={mailFetching ? 'Fetching mail' : 'Refresh'}
@@ -967,6 +978,7 @@ export function ThreadRail({
           >
             <SquareCheck
               as="span"
+              data-row-check=""
               role="checkbox"
               tabIndex={0}
               aria-checked={checked}
@@ -986,6 +998,7 @@ export function ThreadRail({
               {checked && <Check aria-hidden="true" />}
             </SquareCheck>
             <RowStar
+              data-row-star=""
               role="button"
               tabIndex={0}
               aria-pressed={starred}

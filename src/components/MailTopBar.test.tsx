@@ -40,6 +40,27 @@ describe('mobile mailbox drawer toggle', () => {
     expect(container.querySelector('[data-nav-toggle]')?.getAttribute('aria-label')).toBe('Close mailboxes')
   })
 })
+describe('phone chrome (?embed=mobile or ≤640px)', () => {
+  const settingsButtons = () => container.querySelectorAll('[aria-label="Mail settings"]')
+  const refreshButtons = () =>
+    [...container.querySelectorAll('button')].filter(button =>
+      /^(Fetch mail now|Fetching mail|Refresh)$/.test(button.getAttribute('aria-label') ?? ''))
+
+  it('adds no Settings gear on desktop, where the shell header carries one', async () => {
+    await act(async () => root.render(<MailTopBar {...props()} />))
+    expect(settingsButtons()).toHaveLength(0)
+    expect(container.querySelector('header')?.hasAttribute('data-mobile-chrome')).toBe(false)
+  })
+  it('carries exactly one Settings and one Refresh control when the shell header is gone', async () => {
+    const p = props()
+    await act(async () => root.render(<MailTopBar {...p} mobileChrome />))
+    expect(container.querySelector('header')?.hasAttribute('data-mobile-chrome')).toBe(true)
+    expect(settingsButtons()).toHaveLength(1)
+    expect(refreshButtons()).toHaveLength(1)
+    await act(async () => (settingsButtons()[0] as HTMLButtonElement).click())
+    expect(p.openSettings).toHaveBeenCalledOnce()
+  })
+})
 describe('server search results', () => {
   it('opens Calendar beside Mail from the labeled toolbar icon', async () => {
     const openCalendar = vi.fn()
