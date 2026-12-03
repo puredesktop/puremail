@@ -1886,12 +1886,13 @@ export function ThreadReader({
      up past it. The crossfade is opacity only — the back button and the
      triage cluster never move. */
   const readerToolbar = (
-      <ReaderToolbar role="toolbar" aria-label="Mail actions">
+      <ReaderToolbar role="toolbar" aria-label="Mail actions" data-reader-toolbar="">
         {/* The way back to the index: the reader REPLACED the list, so the
             arrow (and Escape) is how the list returns. */}
         {!isSplitPane && (
           <ReaderBackButton
             type="button"
+            data-reader-back=""
             onClick={closeThread}
             aria-label="Back to the thread list (Esc)"
           >
@@ -2114,6 +2115,7 @@ export function ThreadReader({
         </ReaderToolbarButton>
         <ReaderToolbarButton
           type="button"
+          data-phone-in-more=""
           aria-label="Mark unread"
           onClick={markSelectedUnread}
         >

@@ -5,6 +5,7 @@ import { App } from './App'
 import { installMailAppearance } from './lib/mailAppearance'
 import { MailStyles } from './ui/styles'
 import { guardDevelopmentTiming } from './lib/developmentTiming'
+import { applyMobileEmbedMarker } from './lib/mobileEmbed'
 
 if (import.meta.env.DEV) {
   const restore = guardDevelopmentTiming(performance)
@@ -12,6 +13,10 @@ if (import.meta.env.DEV) {
 }
 
 bridge.deferViewportReady()
+
+// ?embed=mobile → data-embed="mobile" on <html> before the first paint, so
+// the single-bar phone chrome never flashes the desktop stack first.
+applyMobileEmbedMarker()
 
 installMailAppearance()
 

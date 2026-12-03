@@ -2152,6 +2152,8 @@ export function ComposeEditor({
           data-puremail-compose-dock
           $dropActive={composeDropActive}
           $inline={isRun}
+          // The floating window (not a run card) goes full-screen on a phone.
+          data-dock-floating={isRun ? undefined : ''}
           style={!isRun && dockMinimized ? { display: 'none' } : undefined}
           onKeyDown={handleDockKeyDown}
           onDragEnter={event => {

@@ -348,6 +348,17 @@ export const MailToast = styled.div<{ $tone?: 'info' | 'undo' | 'error' }>`
   white-space: normal;
   overflow-wrap: anywhere;
   line-height: 1.4;
+
+  /* Phone: a full-width banner. left: 50% caps the box at half the screen,
+     which wrapped the message into a tall, skinny column. */
+  @media (max-width: 640px) {
+    left: 12px;
+    right: 12px;
+    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    width: auto;
+    max-width: calc(100vw - 24px);
+    transform: none;
+  }
 `
 
 export const MailToastAction = styled.button`

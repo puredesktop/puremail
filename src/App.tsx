@@ -8,6 +8,8 @@ import { AppErrorBoundary } from './components/AppErrorBoundary'
 import { PureMailShell } from './components/PureMailShell'
 import { usePureMailBoot } from './hooks/usePureMailBoot'
 import { useCopyKnown } from './hooks/useCopyKnown'
+import { useMobileChrome } from './hooks/useNarrowViewport'
+import { useCompactInRoom } from './hooks/useCompactInRoom'
 
 function isStandaloneDevMode(): boolean {
   return import.meta.env.DEV && window.parent === window
@@ -30,6 +32,13 @@ export function App(): React.ReactElement {
   // Release the shell's viewport loader the moment we show FINAL UI — the
   // mail shell, or an error screen (an error hidden behind the loader for
   // its 20s timeout would read as a hang).
+  const mobileChrome = useMobileChrome()
+  // Held in a room, PureMailShell keeps its compact chrome — no phone top bar,
+  // so no replacement Settings gear — and the shell header (with its gear)
+  // must stay. Same condition as the shell's data-mobile-chrome stamp.
+  const compactInRoom = useCompactInRoom()
+  const collapseShellHeader = mobileChrome.collapsed && !compactInRoom
+
   const showsFinalUi = Boolean(
     (bridgeError && !standalone) || bootError || (appReady && copyKnown && boot),
   )
@@ -73,6 +82,11 @@ export function App(): React.ReactElement {
   return (
     <AppFrame
       data-puremail-standalone={standalone ? 'true' : undefined}
+      data-embed={mobileChrome.embedded ? 'mobile' : undefined}
+      // One bar of chrome on a phone: the shell's identity header (brand,
+      // assistant controls, its own Settings gear) collapses away and Mail's
+      // top bar carries the single Settings and Refresh controls instead.
+      hideWordmark={collapseShellHeader}
       // New mission… in the header: the open conversation and its documents.
       assign={() => assignHandoff.current?.() ?? null}
     >
