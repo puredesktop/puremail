@@ -104,30 +104,65 @@ export async function createBootProvider(persistedStore?: MailStore | null): Pro
     new URLSearchParams(window.location.search).get('preview') === '1'
   ) {
     const { demoMailStoreForNow: devPreviewStore } = await import('../test/mailFixtures')
-    const base = devPreviewStore(new Date())
+    const now = new Date()
+    const base = devPreviewStore(now)
+    const inboxId = base.mailboxes.find(m => m.role === 'inbox')?.id ?? 'mailbox_inbox'
+    const accountId = base.accounts[0]?.id ?? 'acct_demo'
+    const ownerEmail = base.accounts[0]?.email ?? 'alex@example.com'
+    const newsletterAt = new Date(now.getTime() - 2 * 60 * 60 * 1000).toISOString()
+    const receiptAt = new Date(now.getTime() - 3 * 60 * 60 * 1000).toISOString()
     const previewStore: MailStore = {
       ...base,
+      threads: [
+        ...base.threads,
+        {
+          id: 'thread_preview_newsletter',
+          accountId,
+          mailboxId: inboxId,
+          subject: 'Weekly Systems Digest #42 — Local-First Mail Architecture',
+          participants: [{ name: 'Systems Weekly', email: 'digest@systemsweekly.substack.com' }],
+          labels: [],
+          status: 'inbox',
+          priority: 'none',
+          summary: 'Weekly engineering digest covering offline-first sync, zero-latency UI, and local AI workflows.',
+          lastMessageAt: newsletterAt,
+          syncState: 'synced',
+        },
+        {
+          id: 'thread_preview_receipt',
+          accountId,
+          mailboxId: inboxId,
+          subject: 'Your receipt #4092 from Linear',
+          participants: [{ name: 'Linear Billing', email: 'receipts@linear.app' }],
+          labels: [],
+          status: 'inbox',
+          priority: 'none',
+          summary: 'Payment received for Linear workspace subscription ($96.00). Receipt attached.',
+          lastMessageAt: receiptAt,
+          syncState: 'synced',
+        },
+      ],
       snippets: [
         {
           id: 'snip_approve',
           title: 'Quick Approval',
           shortcut: 'approve',
           body: 'Hi {{recipient_first_name}},\n\nLooks great — approved to proceed.\n\nBest,\n{{my_name}}',
-          updatedAt: new Date().toISOString(),
+          updatedAt: now.toISOString(),
         },
         {
           id: 'snip_schedule',
           title: 'Schedule Sync',
           shortcut: 'sync',
           body: 'Hi {{recipient_first_name}},\n\nHappy to walk through {{subject}} live. Do you have 20 minutes Tuesday or Wednesday afternoon?\n\nBest,\n{{my_name}}',
-          updatedAt: new Date().toISOString(),
+          updatedAt: now.toISOString(),
         },
         {
           id: 'snip_followup',
           title: 'Gentle Follow-Up',
           shortcut: 'bump',
           body: 'Hi {{recipient_first_name}},\n\nFloating this back up in case it got buried — let me know when you have a moment.\n\nBest,\n{{my_name}}',
-          updatedAt: new Date().toISOString(),
+          updatedAt: now.toISOString(),
         },
       ],
       vipSenders: base.threads[0]?.participants?.[0]?.email
@@ -137,22 +172,48 @@ export async function createBootProvider(persistedStore?: MailStore | null): Pro
         ...base.settings,
         screenerEnabled: true,
       },
-      messages: base.messages.map((msg, idx) =>
-        idx === 0
-          ? {
-              ...msg,
-              authResults: {
-                spf: 'pass',
-                dkim: 'pass',
-                dmarc: 'pass',
-                raw: 'mx.pure.science; spf=pass smtp.mailfrom=acme.example; dkim=pass header.i=@acme.example; dmarc=pass',
-              },
-              bodyHtml:
-                msg.bodyHtml ||
-                `<p>${msg.body.replace(/\n\n/g, '</p><p>').replace(/\n/g, '<br/>')}</p><img src="https://track.hubspot.com/open.gif?id=demo123" width="1" height="1" alt="" />`,
-            }
-          : msg,
-      ),
+      messages: [
+        ...base.messages.map((msg, idx) =>
+          idx === 0
+            ? {
+                ...msg,
+                authResults: {
+                  spf: 'pass' as const,
+                  dkim: 'pass' as const,
+                  dmarc: 'pass' as const,
+                  raw: 'mx.pure.science; spf=pass smtp.mailfrom=acme.example; dkim=pass header.i=@acme.example; dmarc=pass',
+                },
+                bodyHtml:
+                  msg.bodyHtml ||
+                  `<p>${msg.body.replace(/\n\n/g, '</p><p>').replace(/\n/g, '<br/>')}</p><img src="https://track.hubspot.com/open.gif?id=demo123" width="1" height="1" alt="" />`,
+              }
+            : msg,
+        ),
+        {
+          id: 'msg_preview_newsletter_1',
+          threadId: 'thread_preview_newsletter',
+          from: { name: 'Systems Weekly', email: 'digest@systemsweekly.substack.com' },
+          to: [{ name: 'User', email: ownerEmail }],
+          subject: 'Weekly Systems Digest #42 — Local-First Mail Architecture',
+          body: 'Welcome to Issue #42 of Systems Weekly. This edition explores deterministic local inbox routing, privacy-preserving email triage, and sub-50ms keyboard navigation.\n\nUnsubscribe anytime.',
+          listUnsubscribe: '<https://systemsweekly.substack.com/unsubscribe>',
+          listUnsubscribePost: 'List-Unsubscribe=One-Click',
+          receivedAt: newsletterAt,
+          attachments: [],
+          read: false,
+        },
+        {
+          id: 'msg_preview_receipt_1',
+          threadId: 'thread_preview_receipt',
+          from: { name: 'Linear Billing', email: 'receipts@linear.app' },
+          to: [{ name: 'User', email: ownerEmail }],
+          subject: 'Your receipt #4092 from Linear',
+          body: 'Thank you for your payment of $96.00 on December 3, 2026. Invoice #4092 is paid in full.',
+          receivedAt: receiptAt,
+          attachments: [],
+          read: true,
+        },
+      ],
     }
     return {
       source: 'demo' as const,

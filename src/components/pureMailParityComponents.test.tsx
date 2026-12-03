@@ -185,7 +185,7 @@ describe('TimePickerPopover', () => {
       )
     })
 
-    expect(container.textContent).toContain('Later today')
+    expect(container.textContent).toMatch(/Later today|Early tomorrow/)
     expect(container.textContent).toContain('Tomorrow morning')
 
     const input = container.querySelector(

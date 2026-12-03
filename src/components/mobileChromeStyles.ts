@@ -405,4 +405,69 @@ export const MobileChromeStyle = createGlobalStyle`
     right: 0;
     width: auto;
   }
+
+  /* ── Local Split Inbox Tabs: zero overflow, 44px touch targets on phone. ─
+     The bar clips sideways only, so the customise popover still drops down
+     below it; the tabs scroll inside their own strip with the same fade and
+     trailing room as the filter tabs above. */
+  ${S} [data-split-inbox-bar] {
+    box-sizing: border-box;
+    max-width: 100%;
+    height: auto;
+    min-height: 44px;
+    gap: 2px;
+    padding: 0 4px;
+    overflow-x: clip;
+    overflow-y: visible;
+  }
+  ${S} [data-split-inbox-bar] [role='tablist'] {
+    min-width: 0;
+    scroll-padding-inline: 4px;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
+  }
+  ${S} [data-split-inbox-bar] [role='tablist']::after {
+    content: '';
+    flex: none;
+    width: 20px;
+    height: 1px;
+  }
+  /* Every tab one weight, so switching never reflows its neighbours. */
+  ${S} [data-split-inbox-bar] [role='tab'] {
+    min-height: 44px;
+    font-weight: 500;
+  }
+  /* Icons alone on the two bar actions; a phone has no [ ] keys to hint at. */
+  ${S} [data-split-inbox-bar] [data-split-action-label],
+  ${S} [data-split-inbox-bar] kbd {
+    display: none;
+  }
+  ${S} [data-split-inbox-bar] :is([data-morning-triage-launch], [data-split-customize]) {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 10px;
+  }
+  /* The customise popover spans the screen, inset 4px, and scrolls inside. */
+  ${S} [data-split-inbox-bar] > [role='dialog'] {
+    left: 4px;
+    right: 4px;
+    width: auto;
+    max-width: none;
+    max-height: min(72dvh, 560px);
+  }
+
+  /* ── Morning Triage Deck: full-screen sheet, never wider than the phone. ─ */
+  ${S} [data-morning-triage] {
+    max-width: 100vw;
+    overflow-x: hidden;
+  }
+  ${S} [data-morning-triage] kbd {
+    display: none;
+  }
+  ${S} [data-morning-triage] [role='toolbar'] > * {
+    min-width: 0;
+  }
+  ${S} [data-morning-triage] [role='menu'] {
+    max-width: calc(100vw - 24px);
+  }
 `
