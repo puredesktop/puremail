@@ -2115,6 +2115,7 @@ export function ThreadReader({
         </ReaderToolbarButton>
         <ReaderToolbarButton
           type="button"
+          data-phone-in-more=""
           aria-label="Mark unread"
           onClick={markSelectedUnread}
         >

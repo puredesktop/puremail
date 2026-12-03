@@ -21,7 +21,10 @@ import {
   NavDrawerBackdrop,
   NavRail,
   PaneScroll,
+  ReaderCondensedSubject,
   ReaderScrollBody,
+  ReaderToolbarSwap,
+  ReaderToolbarSwapLayer,
   RowLabels,
   TopAccountChip,
   TopBarNavToggle,
@@ -251,6 +254,10 @@ export const MobileChromeStyle = createGlobalStyle`
   /* ── Filter tabs: tighter, with a fade and trailing room at the right
      edge so the last tab reads as "scroll for more", never as sliced. ─── */
   ${S} ${FilterChipRow} {
+    /* Grow to hold the 44px tabs: a wide ?embed=mobile frame (>768px) keeps
+       the row's desktop fixed height, which sliced the tabs vertically. */
+    height: auto;
+    min-height: 44px;
     gap: 0;
     padding: 0 4px;
     scroll-padding-inline: 4px;
@@ -285,11 +292,47 @@ export const MobileChromeStyle = createGlobalStyle`
   /* ── Reading: a sticky 48px bar with a 44px way back, readable type. ─── */
   ${S} [data-reader-toolbar] {
     height: 48px;
+    gap: 0;
     padding: 0 4px;
     background: var(--puremail-pane-header-bg, var(--pure-chrome-bar));
     /* Clip sideways only: the More menu still drops down out of the bar. */
     overflow-x: clip;
     overflow-y: visible;
+  }
+  /* The triage cluster (Snooze … File, More) is pinned and never shrinks, so
+     File and More are always on screen at 390–450px. The flexible middle —
+     the reply cluster — gives way instead: it shrinks to what is left and
+     scrolls sideways inside itself. It holds no menus, so its scroller clips
+     nothing; the bar keeps overflow visible for the File/More/Snooze menus. */
+  ${S} [data-reader-toolbar] > * {
+    flex: none;
+  }
+  ${S} [data-reader-toolbar] > ${ReaderToolbarSwap} {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+  ${S} ${ReaderToolbarSwapLayer} {
+    gap: 2px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+  ${S} ${ReaderToolbarSwapLayer}::-webkit-scrollbar {
+    display: none;
+  }
+  ${S} ${ReaderToolbarSwapLayer} > * {
+    flex: none;
+  }
+  ${S} ${ReaderToolbarSwapLayer} > ${ReaderCondensedSubject} {
+    flex: 1 1 auto;
+    min-width: 64px;
+  }
+  /* Mark unread is the first item in More: on a phone the duplicate button
+     goes, buying the reply cluster room. */
+  ${S} [data-reader-toolbar] > [data-phone-in-more] {
+    display: none;
   }
   ${S} ${MessageStickyAnchor} {
     top: 48px;
