@@ -2,6 +2,8 @@ import * as chrono from 'chrono-node'
 import { buildSnoozePresets } from './timePresets'
 import { draftComposeKind, replyComposeSubject, replyToContacts } from './replyCompose'
 import {
+  createProposalEnvelope,
+  createProposalId,
   createUndoToken,
   getSharedProposalBus,
   type CreateProposalInput,
@@ -667,68 +669,81 @@ export function saveCrossAppProposals(proposals: CrossAppProposal[]): CrossAppPr
 }
 
 export function toProposalBusInput(proposal: CrossAppProposal): CreateProposalInput {
-  const senderLabel = proposal.sender.name || proposal.sender.email
-  const originLabel = proposal.sourceSubject?.trim() || proposal.title
-  const deepLink = `purescience://puremail/thread/${encodeURIComponent(proposal.sourceThreadId)}`
+  const senderLabel = (proposal.sender.name || proposal.sender.email || 'Sender').slice(0, 160)
+  const originLabel = (proposal.sourceSubject?.trim() || proposal.title).slice(0, 240)
+  const safeThreadId = proposal.sourceThreadId.slice(0, 200)
+  const deepLink = `purescience://puremail/thread/${encodeURIComponent(safeThreadId)}`
   const undoToken = proposal.busUndoToken || createUndoToken()
+  // Always use a bounded bus envelope ID so long IMAP Message-IDs never truncate out of sync with Undo.
+  const busId =
+    proposal.busEnvelopeId && proposal.busEnvelopeId.length <= 160
+      ? proposal.busEnvelopeId
+      : createProposalId(proposal.kind === 'puretasks' ? 'pm_task' : 'pm_cal')
 
   if (proposal.kind === 'puretasks') {
     return {
-      id: proposal.busEnvelopeId || proposal.id,
+      id: busId,
       sourceApp: 'puremail',
       targetApp: 'puretasks',
       kind: 'task',
-      title: proposal.title,
-      body: proposal.snippet,
+      title: proposal.title.slice(0, 240),
+      body: proposal.snippet.slice(0, 4000),
       metadata: {
         priority: proposal.priority === 'none' ? 'medium' : proposal.priority,
-        dueHint: proposal.dueHint,
-        senderName: proposal.sender.name,
-        senderEmail: proposal.sender.email,
-        sourceThreadId: proposal.sourceThreadId,
-        ...(proposal.sourceMessageId ? { sourceMessageId: proposal.sourceMessageId } : {}),
+        dueHint: proposal.dueHint.slice(0, 120),
+        senderName: proposal.sender.name.slice(0, 120),
+        senderEmail: proposal.sender.email.slice(0, 160),
+        sourceThreadId: safeThreadId,
+        ...(proposal.sourceMessageId ? { sourceMessageId: proposal.sourceMessageId.slice(0, 200) } : {}),
       },
       origin: {
         app: 'puremail',
-        itemId: proposal.sourceThreadId,
+        itemId: safeThreadId,
         label: originLabel,
         deepLink,
         senderOrSpeaker: senderLabel,
         timestamp: proposal.createdAt,
       },
       createdAt: proposal.createdAt,
-      idempotencyKey: `puremail:task:${proposal.sourceThreadId}:${proposal.id}`,
+      idempotencyKey: `puremail:task:${busId}`,
       undoToken,
     }
   }
 
+  // Bound participants metadata so large calendar invites never exceed the 16 KiB bus metadata limit.
+  const boundedParticipants = proposal.participants.slice(0, 25).map(p => ({
+    name: p.name.slice(0, 80),
+    email: p.email.slice(0, 120),
+  }))
+
   return {
-    id: proposal.busEnvelopeId || proposal.id,
+    id: busId,
     sourceApp: 'puremail',
     targetApp: 'purecalendar',
     kind: 'calendar_block',
-    title: proposal.title,
-    body: proposal.snippet,
+    title: proposal.title.slice(0, 240),
+    body: proposal.snippet.slice(0, 4000),
     metadata: {
       durationMinutes: proposal.proposedDurationMin,
-      timeHint: proposal.timeHint,
+      timeHint: proposal.timeHint.slice(0, 120),
       priority: 'medium',
-      participants: proposal.participants.map(p => ({ name: p.name, email: p.email })),
-      senderName: proposal.sender.name,
-      senderEmail: proposal.sender.email,
-      sourceThreadId: proposal.sourceThreadId,
-      ...(proposal.sourceMessageId ? { sourceMessageId: proposal.sourceMessageId } : {}),
+      participants: boundedParticipants,
+      participantCount: proposal.participants.length,
+      senderName: proposal.sender.name.slice(0, 120),
+      senderEmail: proposal.sender.email.slice(0, 160),
+      sourceThreadId: safeThreadId,
+      ...(proposal.sourceMessageId ? { sourceMessageId: proposal.sourceMessageId.slice(0, 200) } : {}),
     },
     origin: {
       app: 'puremail',
-      itemId: proposal.sourceThreadId,
+      itemId: safeThreadId,
       label: originLabel,
       deepLink,
       senderOrSpeaker: senderLabel,
       timestamp: proposal.createdAt,
     },
     createdAt: proposal.createdAt,
-    idempotencyKey: `puremail:calendar:${proposal.sourceThreadId}:${proposal.id}`,
+    idempotencyKey: `puremail:calendar:${busId}`,
     undoToken,
   }
 }
@@ -738,14 +753,24 @@ export function emitCrossAppProposal(
   bus: ProposalBusClient = getSharedProposalBus(),
 ): CrossAppProposal[] {
   const undoToken = proposal.busUndoToken || createUndoToken()
+  const busId =
+    proposal.busEnvelopeId && proposal.busEnvelopeId.length <= 160
+      ? proposal.busEnvelopeId
+      : proposal.id.length <= 160
+        ? proposal.id
+        : createProposalId(proposal.kind === 'puretasks' ? 'pm_task' : 'pm_cal')
   const enriched: CrossAppProposal = {
     ...proposal,
-    busEnvelopeId: proposal.busEnvelopeId || proposal.id,
+    busEnvelopeId: busId,
     busUndoToken: undoToken,
   }
+  // Validate the envelope synchronously BEFORE persisting so invalid/oversized metadata never confirms a failed handoff.
+  const busInput = toProposalBusInput(enriched)
+  createProposalEnvelope(busInput)
+
   const existing = readCrossAppProposals().filter(item => item.id !== enriched.id)
   const next = saveCrossAppProposals([enriched, ...existing])
-  void bus.publish(toProposalBusInput(enriched))
+  void bus.publish(busInput)
   if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
     window.dispatchEvent(
       new CustomEvent(CROSS_APP_PROPOSAL_EVENT, {
@@ -762,8 +787,13 @@ export function revokeCrossAppProposal(
 ): CrossAppProposal[] {
   const existing = readCrossAppProposals()
   const removed = existing.find(item => item.id === proposalId) ?? null
+  const busId = removed?.busEnvelopeId ?? proposalId
+  // Only revoke on the bus if still pending (never silently revoke an already-accepted card).
+  const currentBusEnv = bus.getById(busId)
+  if (!currentBusEnv || currentBusEnv.status === 'pending') {
+    void bus.undo(busId, removed?.busUndoToken)
+  }
   const next = saveCrossAppProposals(existing.filter(item => item.id !== proposalId))
-  void bus.undo(removed?.busEnvelopeId ?? proposalId, removed?.busUndoToken)
   if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined' && removed) {
     window.dispatchEvent(
       new CustomEvent(CROSS_APP_PROPOSAL_EVENT, {

@@ -1693,9 +1693,13 @@ export function MorningTriageDeck({
                   <ConfirmedChip key={prop.id} data-proposal-chip={prop.kind}>
                     <Check size={13} aria-hidden="true" />
                     <span>
-                      {prop.kind === 'puretasks'
-                        ? `Sent live to PureTasks (Proposal Bus): ${prop.title}`
-                        : `Sent live to PureCalendar (Proposal Bus): ${prop.title} (${prop.proposedDurationMin}m · ${prop.timeHint})`}
+                      {prop.busEnvelopeId
+                        ? prop.kind === 'puretasks'
+                          ? `Sent live to PureTasks (Proposal Bus): ${prop.title}`
+                          : `Sent live to PureCalendar (Proposal Bus): ${prop.title} (${prop.proposedDurationMin}m · ${prop.timeHint})`
+                        : prop.kind === 'puretasks'
+                          ? `Queued locally for PureTasks: ${prop.title}`
+                          : `Queued locally for PureCalendar: ${prop.title} (${prop.proposedDurationMin}m · ${prop.timeHint})`}
                     </span>
                     <InlineUndoLink
                       type="button"

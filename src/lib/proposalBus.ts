@@ -7,13 +7,14 @@
  * Transports:
  * 1. Local same-origin / Desktop transport (zero server required):
  *    - BroadcastChannel('purescience-proposal-bus-v1') for instant cross-tab / cross-webview push
- *    - localStorage durable queue + storage event sync + same-tab CustomEvent fallback
- *    - Optional PureDesktop IPC bridge (window.__TAURI_INTERNALS__ / window.pureAppHost)
+ *    - localStorage durable queue (with in-memory fallback if storage writes fail) + storage sync + CustomEvent
+ *    - Optional PureDesktop IPC bridge (platform bridge, window.__TAURI_INTERNALS__, window.pureAppHost)
  * 2. Cloud PureServer relay transport (when signed in / configured):
  *    - POST /v1/proposals
- *    - GET  /v1/proposals?targetApp=...&status=pending
- *    - POST /v1/proposals/:id/decide  ({ action: 'accept' | 'dismiss' | 'undo', undoToken? })
- *    - Idempotency deduplication + durable offline retry outbox
+ *    - GET  /v1/proposals?targetApp=...&status=all&cursor=...
+ *    - POST /v1/proposals/:id/decide  ({ action: 'accept' | 'dismiss' | 'undo' | 'reopen', undoToken? })
+ *    - Idempotency deduplication, account/relay-scoped durable offline retry outbox,
+ *      publish-before-decide ordering, bounded request timeout, and automatic reconciliation.
  */
 
 export const PROPOSAL_BUS_VERSION = 1 as const
@@ -27,6 +28,8 @@ export const PROPOSAL_BUS_MAX_TITLE_LENGTH = 240
 export const PROPOSAL_BUS_MAX_BODY_LENGTH = 16_000
 export const PROPOSAL_BUS_MAX_METADATA_BYTES = 16_384
 export const PROPOSAL_BUS_MAX_OUTBOX = 200
+export const PROPOSAL_BUS_DEFAULT_CLOUD_TIMEOUT_MS = 8_000
+export const PROPOSAL_BUS_DEFAULT_POLL_MS = 15_000
 
 export const PROPOSAL_APP_IDS = [
   'puremail',
@@ -57,7 +60,7 @@ export const PROPOSAL_STATUSES = [
 
 export type ProposalStatus = (typeof PROPOSAL_STATUSES)[number]
 
-export type ProposalDecisionAction = 'accept' | 'dismiss' | 'undo'
+export type ProposalDecisionAction = 'accept' | 'dismiss' | 'undo' | 'reopen'
 
 export interface ProposalOrigin {
   app: ProposalAppId
@@ -143,6 +146,9 @@ export interface PureAppHostBridge {
     undoToken?: string,
   ) => void | Promise<unknown>
   onProposal?: (handler: (message: unknown) => void) => (() => void) | void
+  /** Generic Electron / PureDesktop platform bridge call/event surface (optional). */
+  call?: (method: string, args?: unknown[]) => Promise<unknown>
+  onEvent?: (event: string, handler: (payload: unknown) => void) => (() => void) | void
 }
 
 export interface ProposalBusCloudConfig {
@@ -152,6 +158,8 @@ export interface ProposalBusCloudConfig {
   credentials?: RequestCredentials
   pollIntervalMs?: number
   pollFilter?: ProposalBusFilter
+  timeoutMs?: number
+  autoFlushOnStart?: boolean
 }
 
 export interface ProposalBusClientOptions {
@@ -171,12 +179,14 @@ export interface PublishResult {
   deduplicated: boolean
   deliveredCloud: boolean
   queuedOffline: boolean
+  persistedDurable: boolean
 }
 
 export interface DecideResult {
   envelope: PureProposalEnvelope | null
   deliveredCloud: boolean
   queuedOffline: boolean
+  persistedDurable: boolean
 }
 
 interface ProposalBusWireMessage {
@@ -190,6 +200,8 @@ interface ProposalBusWireMessage {
 interface CloudOutboxItem {
   opId: string
   kind: 'publish' | 'decide'
+  relayUrl: string
+  authScope: string
   envelope?: PureProposalEnvelope
   proposalId?: string
   action?: ProposalDecisionAction
@@ -226,7 +238,17 @@ export function isSafeProposalDeepLink(url: string | undefined | null): boolean 
   if (url === undefined || url === null || url === '') return true
   const trimmed = url.trim()
   if (trimmed.length > 2048) return false
-  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return true
+  // Reject control characters and backslashes that browsers normalize into host separators.
+  if (/[\u0000-\u001F\u007F\\]/.test(trimmed)) return false
+  if (trimmed.startsWith('/')) {
+    if (trimmed.startsWith('//')) return false
+    try {
+      const resolved = new URL(trimmed, 'https://purescience.invalid')
+      return resolved.origin === 'https://purescience.invalid'
+    } catch {
+      return false
+    }
+  }
   try {
     const parsed = new URL(trimmed)
     return (
@@ -253,6 +275,20 @@ function randomHex(byteLength: number): string {
     out += bytes[i]!.toString(16).padStart(2, '0')
   }
   return out
+}
+
+/** Fast deterministic non-reversible 64-bit FNV-1a hex fingerprint for key scoping. */
+function shortFingerprint(input: string): string {
+  let h1 = 0x811c9dc5
+  let h2 = 0x01000193
+  for (let i = 0; i < input.length; i += 1) {
+    const c = input.charCodeAt(i)
+    h1 ^= c
+    h1 = Math.imul(h1, 0x01000193)
+    h2 ^= c + i
+    h2 = Math.imul(h2, 0x85ebca6b)
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`
 }
 
 export function createProposalId(prefix = 'prop'): string {
@@ -391,10 +427,25 @@ export function createProposalEnvelope(
   const body = (input.body ?? '').slice(0, PROPOSAL_BUS_MAX_BODY_LENGTH)
   const createdAt = input.createdAt ?? new Date(nowMs).toISOString()
   const id = (input.id?.trim() || createProposalId()).slice(0, 160)
-  const idempotencyKey = (
-    input.idempotencyKey?.trim() ||
-    `${input.sourceApp}:${input.targetApp}:${input.kind}:${input.origin.itemId}:${id}`
-  ).slice(0, 200)
+
+  // Always preserve uniqueness of generated idempotency keys even when origin.itemId is long.
+  let idempotencyKey: string
+  if (input.idempotencyKey?.trim()) {
+    const rawKey = input.idempotencyKey.trim()
+    idempotencyKey =
+      rawKey.length <= 200
+        ? rawKey
+        : `${rawKey.slice(0, 180)}_${shortFingerprint(rawKey)}`
+  } else {
+    const itemTag =
+      input.origin.itemId.length <= 48
+        ? input.origin.itemId.trim()
+        : `${input.origin.itemId.trim().slice(0, 32)}_${shortFingerprint(input.origin.itemId)}`
+    const prefix = `${input.sourceApp}:${input.targetApp}:${input.kind}:${itemTag}:`
+    const maxIdSlice = Math.max(24, 200 - prefix.length)
+    idempotencyKey = `${prefix}${id.slice(0, maxIdSlice)}`.slice(0, 200)
+  }
+
   const undoToken = (input.undoToken?.trim() || createUndoToken()).slice(0, 200)
 
   if (!isSafeProposalDeepLink(input.origin.deepLink)) {
@@ -451,7 +502,15 @@ export function matchesProposalFilter(
 function statusForDecisionAction(action: ProposalDecisionAction): ProposalStatus {
   if (action === 'accept') return 'accepted'
   if (action === 'dismiss') return 'dismissed'
+  if (action === 'reopen') return 'pending'
   return 'undone'
+}
+
+function actionForStatus(status: ProposalStatus): ProposalDecisionAction | undefined {
+  if (status === 'accepted') return 'accept'
+  if (status === 'dismissed') return 'dismiss'
+  if (status === 'undone') return 'undo'
+  return undefined
 }
 
 function detectBrowserStorage(): ProposalBusStorageLike | null {
@@ -483,7 +542,7 @@ function detectTauriInvoke(): ProposalTauriInvokeFn | null {
 
 function detectPureAppHost(): PureAppHostBridge | null {
   const g = globalThis as Record<string, unknown>
-  const host = g.pureAppHost
+  const host = g.pureAppHost ?? g.__PURE_DESKTOP_BRIDGE__
   if (host && typeof host === 'object') {
     return host as PureAppHostBridge
   }
@@ -509,6 +568,9 @@ export function detectAutoCloudConfig(): ProposalBusCloudConfig | null {
         storage?.getItem('purescience:session-token') ||
         null,
       credentials: 'include',
+      pollIntervalMs: PROPOSAL_BUS_DEFAULT_POLL_MS,
+      timeoutMs: PROPOSAL_BUS_DEFAULT_CLOUD_TIMEOUT_MS,
+      autoFlushOnStart: true,
     }
   } catch {
     return null
@@ -528,6 +590,12 @@ export class ProposalBusClient {
   private channel: ProposalBroadcastChannelLike | null = null
   private memoryStore: PureProposalEnvelope[] = []
   private memoryOutbox: CloudOutboxItem[] = []
+  private storageWriteFailed = false
+  private outboxWriteFailed = false
+  private idAliases = new Map<string, string>()
+  private observedStateById = new Map<string, string>()
+  private inFlightPublishes = new Map<string, Promise<void>>()
+  private retryTimer: ReturnType<typeof setTimeout> | null = null
   private listeners = new Set<{ listener: ProposalBusListener; filter?: ProposalBusFilter }>()
   private cleanupFns: Array<() => void> = []
   private pollTimer: ReturnType<typeof setInterval> | null = null
@@ -545,17 +613,51 @@ export class ProposalBusClient {
     this.clientId = `bus_${randomHex(8)}`
 
     this.memoryStore = this.readStoredEnvelopes()
+    for (const env of this.memoryStore) {
+      this.observedStateById.set(env.id, this.stateSignature(env))
+    }
     this.memoryOutbox = this.readOutbox()
 
     this.setupLocalTransports(options.createBroadcastChannel)
     this.setupCloudPolling()
+    if (this.cloud?.autoFlushOnStart && this.memoryOutbox.length > 0) {
+      void this.flushOutbox()
+    }
+  }
+
+  private stateSignature(env: PureProposalEnvelope): string {
+    return `${env.status}|${env.updatedAt ?? env.createdAt}|${env.id}`
+  }
+
+  private currentAuthScope(): string {
+    if (!this.cloud) return 'none'
+    const token = this.cloud.getAuthToken?.()?.trim() || ''
+    return token ? `tok_${shortFingerprint(token)}` : 'cookie'
+  }
+
+  private currentRelayUrl(): string {
+    return this.cloud?.baseUrl.replace(/\/+$/, '') ?? ''
+  }
+
+  private resolveCanonicalId(id: string): string {
+    let cur = id
+    const seen = new Set<string>()
+    while (this.idAliases.has(cur) && !seen.has(cur)) {
+      seen.add(cur)
+      cur = this.idAliases.get(cur)!
+    }
+    return cur
   }
 
   setCloudConfig(cloud: ProposalBusCloudConfig | null): void {
     this.cloud = cloud
     this.clearCloudPolling()
+    this.clearRetryTimer()
     if (!this.disposed) {
       this.setupCloudPolling()
+      if (this.cloud?.autoFlushOnStart && this.readOutbox().length > 0) {
+        void this.flushOutbox()
+      }
     }
   }
 
@@ -590,23 +692,22 @@ export class ProposalBusClient {
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       const onStorage = (event: StorageEvent) => {
         if (event.key !== this.storageKey) return
-        const prevById = new Map(this.memoryStore.map(e => [e.id, e]))
-        const loaded = this.readStoredEnvelopes()
+        const loaded = this.readStoredEnvelopes(true)
         this.memoryStore = loaded
         for (const envelope of loaded) {
-          const prev = prevById.get(envelope.id)
-          if (!prev) {
+          const sig = this.stateSignature(envelope)
+          const prevSig = this.observedStateById.get(envelope.id)
+          if (prevSig === sig) continue
+          this.observedStateById.set(envelope.id, sig)
+          if (!prevSig) {
             this.emit({ type: 'publish', envelope, transport: 'storage' })
-          } else if (prev.status !== envelope.status || prev.updatedAt !== envelope.updatedAt) {
-            const action: ProposalDecisionAction | undefined =
-              envelope.status === 'accepted'
-                ? 'accept'
-                : envelope.status === 'dismissed'
-                  ? 'dismiss'
-                  : envelope.status === 'undone'
-                    ? 'undo'
-                    : undefined
-            this.emit({ type: 'decide', envelope, action, transport: 'storage' })
+          } else {
+            this.emit({
+              type: 'decide',
+              envelope,
+              action: actionForStatus(envelope.status),
+              transport: 'storage',
+            })
           }
         }
       }
@@ -627,7 +728,7 @@ export class ProposalBusClient {
       })
     }
 
-    // 3. Optional PureDesktop pureAppHost listener
+    // 3. Optional PureDesktop pureAppHost / platform bridge listener
     if (this.appHost && typeof this.appHost.onProposal === 'function') {
       try {
         const unsub = this.appHost.onProposal(message => {
@@ -640,6 +741,18 @@ export class ProposalBusClient {
         // Best-effort host bridge
       }
     }
+    if (this.appHost && typeof this.appHost.onEvent === 'function') {
+      try {
+        const unsub = this.appHost.onEvent('proposalBus.message', message => {
+          this.handleWireMessage(message, 'desktop')
+        })
+        if (typeof unsub === 'function') {
+          this.cleanupFns.push(unsub)
+        }
+      } catch {
+        // Best-effort bridge event listener
+      }
+    }
   }
 
   private clearCloudPolling(): void {
@@ -647,6 +760,31 @@ export class ProposalBusClient {
       clearInterval(this.pollTimer)
       this.pollTimer = null
     }
+  }
+
+  private clearRetryTimer(): void {
+    if (this.retryTimer !== null) {
+      clearTimeout(this.retryTimer)
+      this.retryTimer = null
+    }
+  }
+
+  private scheduleOutboxRetry(): void {
+    if (this.disposed || !this.cloud || this.retryTimer !== null) return
+    const pending = this.readOutbox().filter(
+      item =>
+        item.relayUrl === this.currentRelayUrl() &&
+        item.authScope === this.currentAuthScope(),
+    )
+    if (pending.length === 0) return
+    const maxAttempts = pending.reduce((m, item) => Math.max(m, item.attempts), 0)
+    const delayMs = Math.min(60_000, 2_000 * Math.pow(2, Math.min(maxAttempts, 5)))
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null
+      if (!this.disposed) {
+        void this.flushOutbox()
+      }
+    }, delayMs)
   }
 
   private setupCloudPolling(): void {
@@ -658,11 +796,13 @@ export class ProposalBusClient {
     }, this.cloud.pollIntervalMs)
   }
 
-  private readStoredEnvelopes(): PureProposalEnvelope[] {
-    if (!this.storage) return [...this.memoryStore]
+  private readStoredEnvelopes(forceStorage = false): PureProposalEnvelope[] {
+    if (!this.storage || (this.storageWriteFailed && !forceStorage)) {
+      return [...this.memoryStore]
+    }
     try {
       const raw = this.storage.getItem(this.storageKey)
-      if (!raw) return []
+      if (!raw) return this.storageWriteFailed ? [...this.memoryStore] : []
       const parsed = JSON.parse(raw)
       if (!Array.isArray(parsed)) return []
       const out: PureProposalEnvelope[] = []
@@ -673,54 +813,70 @@ export class ProposalBusClient {
         seen.add(valid.id)
         out.push(valid)
       }
-      return out.slice(0, PROPOSAL_BUS_MAX_STORED)
+      return out
     } catch {
-      return []
+      return [...this.memoryStore]
     }
   }
 
-  private writeStoredEnvelopes(envelopes: PureProposalEnvelope[]): void {
-    const capped = envelopes
+  private writeStoredEnvelopes(envelopes: PureProposalEnvelope[]): boolean {
+    // Keep all pending envelopes first when capping so large batches never evict active items.
+    const sorted = envelopes
       .slice()
       .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
-      .slice(0, PROPOSAL_BUS_MAX_STORED)
+    const pending = sorted.filter(e => e.status === 'pending')
+    const resolved = sorted.filter(e => e.status !== 'pending')
+    const resolvedCap = Math.max(0, PROPOSAL_BUS_MAX_STORED - pending.length)
+    const capped = [...pending, ...resolved.slice(0, resolvedCap)]
     this.memoryStore = capped
-    if (!this.storage) return
+    if (!this.storage) return false
     try {
       this.storage.setItem(this.storageKey, JSON.stringify(capped))
+      this.storageWriteFailed = false
+      return true
     } catch {
-      // Ignore storage quota errors in sandboxed iframes
+      this.storageWriteFailed = true
+      return false
     }
   }
 
   private readOutbox(): CloudOutboxItem[] {
-    if (!this.storage) return [...this.memoryOutbox]
+    if (!this.storage || this.outboxWriteFailed) return [...this.memoryOutbox]
     try {
       const raw = this.storage.getItem(this.outboxKey)
       if (!raw) return []
       const parsed = JSON.parse(raw)
       if (!Array.isArray(parsed)) return []
-      return parsed.filter(item => item && typeof item === 'object' && typeof item.opId === 'string') as CloudOutboxItem[]
+      return parsed.filter(
+        item => item && typeof item === 'object' && typeof item.opId === 'string',
+      ) as CloudOutboxItem[]
     } catch {
-      return []
+      return [...this.memoryOutbox]
     }
   }
 
-  private writeOutbox(items: CloudOutboxItem[]): void {
+  private writeOutbox(items: CloudOutboxItem[]): boolean {
     const capped = items.slice(-PROPOSAL_BUS_MAX_OUTBOX)
     this.memoryOutbox = capped
-    if (!this.storage) return
+    if (!this.storage) return false
     try {
       this.storage.setItem(this.outboxKey, JSON.stringify(capped))
+      this.outboxWriteFailed = false
+      return true
     } catch {
-      // Ignore storage quota errors
+      this.outboxWriteFailed = true
+      return false
     }
   }
 
-  private enqueueOutbox(item: Omit<CloudOutboxItem, 'opId' | 'attempts' | 'createdAt'>): void {
+  private enqueueOutbox(
+    item: Omit<CloudOutboxItem, 'opId' | 'attempts' | 'createdAt' | 'relayUrl' | 'authScope'>,
+  ): boolean {
+    const relayUrl = this.currentRelayUrl()
+    const authScope = this.currentAuthScope()
     const current = this.readOutbox()
-    // Deduplicate identical pending outbox ops
     const duplicate = current.some(existing => {
+      if (existing.relayUrl !== relayUrl || existing.authScope !== authScope) return false
       if (item.kind === 'publish' && existing.kind === 'publish') {
         return existing.envelope?.idempotencyKey === item.envelope?.idempotencyKey
       }
@@ -729,14 +885,18 @@ export class ProposalBusClient {
       }
       return false
     })
-    if (duplicate) return
+    if (duplicate) return !this.outboxWriteFailed
     current.push({
       ...item,
+      relayUrl,
+      authScope,
       opId: createProposalId('outbox'),
       attempts: 0,
       createdAt: new Date(this.now()).toISOString(),
     })
-    this.writeOutbox(current)
+    const ok = this.writeOutbox(current)
+    this.scheduleOutboxRetry()
+    return ok
   }
 
   private handleWireMessage(
@@ -744,6 +904,9 @@ export class ProposalBusClient {
     transport: 'local' | 'broadcast' | 'desktop',
   ): void {
     if (!isPlainRecord(raw)) return
+    if (typeof raw.channel === 'string' && raw.channel !== this.channelName) {
+      return
+    }
     if (typeof raw.senderClientId === 'string' && raw.senderClientId === this.clientId) {
       return
     }
@@ -752,17 +915,28 @@ export class ProposalBusClient {
 
     const msgType = raw.type === 'decide' ? 'decide' : 'publish'
     const action =
-      raw.action === 'accept' || raw.action === 'dismiss' || raw.action === 'undo'
+      raw.action === 'accept' ||
+      raw.action === 'dismiss' ||
+      raw.action === 'undo' ||
+      raw.action === 'reopen'
         ? raw.action
-        : undefined
+        : actionForStatus(envelope.status)
 
-    const merged = this.upsertLocalEnvelope(envelope)
+    const { envelope: merged, changed } = this.upsertLocalEnvelope(envelope)
+    const sig = this.stateSignature(merged)
+    if (!changed && this.observedStateById.get(merged.id) === sig) {
+      return
+    }
+    this.observedStateById.set(merged.id, sig)
     this.emit({ type: msgType, envelope: merged, action, transport })
   }
 
-  private upsertLocalEnvelope(envelope: PureProposalEnvelope): PureProposalEnvelope {
+  private upsertLocalEnvelope(
+    envelope: PureProposalEnvelope,
+  ): { envelope: PureProposalEnvelope; changed: boolean; persisted: boolean } {
     const current = this.readStoredEnvelopes()
-    const idxById = current.findIndex(item => item.id === envelope.id)
+    const canonicalId = this.resolveCanonicalId(envelope.id)
+    const idxById = current.findIndex(item => item.id === canonicalId || item.id === envelope.id)
     const idxByKey =
       idxById >= 0
         ? idxById
@@ -772,22 +946,37 @@ export class ProposalBusClient {
       const existing = current[idxByKey]!
       const existingUpdated = Date.parse(existing.updatedAt ?? existing.createdAt)
       const incomingUpdated = Date.parse(envelope.updatedAt ?? envelope.createdAt)
-      // Preserve terminal status if incoming is stale pending
+
+      // Never allow stale responses or stale pending messages to overwrite newer decisions.
+      if (existing.status === 'undone' && envelope.status !== 'undone') {
+        return { envelope: existing, changed: false, persisted: !this.storageWriteFailed }
+      }
+      if (incomingUpdated < existingUpdated) {
+        return { envelope: existing, changed: false, persisted: !this.storageWriteFailed }
+      }
       if (
+        incomingUpdated === existingUpdated &&
         existing.status !== 'pending' &&
-        envelope.status === 'pending' &&
-        existingUpdated >= incomingUpdated
+        envelope.status === 'pending'
       ) {
-        return existing
+        return { envelope: existing, changed: false, persisted: !this.storageWriteFailed }
+      }
+
+      if (existing.id !== envelope.id) {
+        this.idAliases.set(existing.id, envelope.id)
       }
       const next = [...current]
       next[idxByKey] = envelope
-      this.writeStoredEnvelopes(next)
-      return envelope
+      const persisted = this.writeStoredEnvelopes(next)
+      const changed =
+        existing.status !== envelope.status ||
+        existing.updatedAt !== envelope.updatedAt ||
+        existing.id !== envelope.id
+      return { envelope, changed, persisted }
     }
 
-    this.writeStoredEnvelopes([envelope, ...current])
-    return envelope
+    const persisted = this.writeStoredEnvelopes([envelope, ...current])
+    return { envelope, changed: true, persisted }
   }
 
   private broadcastWire(message: ProposalBusWireMessage): void {
@@ -823,6 +1012,12 @@ export class ProposalBusClient {
       } catch {
         // Best-effort host bridge
       }
+    } else if (this.appHost?.call) {
+      try {
+        await this.appHost.call('proposalBus.publish', [envelope])
+      } catch {
+        // Best-effort bridge method
+      }
     }
   }
 
@@ -843,6 +1038,12 @@ export class ProposalBusClient {
         await this.appHost.decideProposal(id, action, undoToken)
       } catch {
         // Best-effort host bridge
+      }
+    } else if (this.appHost?.call) {
+      try {
+        await this.appHost.call('proposalBus.decide', [{ id, action, undoToken }])
+      } catch {
+        // Best-effort bridge method
       }
     }
   }
@@ -874,6 +1075,22 @@ export class ProposalBusClient {
     return null
   }
 
+  private async fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+    const fetchFn = this.getFetch()
+    if (!fetchFn) throw new Error('fetch unavailable')
+    const timeoutMs = this.cloud?.timeoutMs ?? PROPOSAL_BUS_DEFAULT_CLOUD_TIMEOUT_MS
+    if (typeof AbortController === 'undefined' || timeoutMs <= 0) {
+      return fetchFn(url, init)
+    }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+      return await fetchFn(url, { ...init, signal: controller.signal })
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   list(filter?: ProposalBusFilter): PureProposalEnvelope[] {
     const current = this.readStoredEnvelopes()
     this.memoryStore = current
@@ -881,9 +1098,10 @@ export class ProposalBusClient {
   }
 
   getById(id: string): PureProposalEnvelope | null {
+    const resolved = this.resolveCanonicalId(id)
     const current = this.readStoredEnvelopes()
     this.memoryStore = current
-    return current.find(item => item.id === id) ?? null
+    return current.find(item => item.id === resolved || item.id === id) ?? null
   }
 
   getOutboxCount(): number {
@@ -908,10 +1126,12 @@ export class ProposalBusClient {
         deduplicated: true,
         deliveredCloud: false,
         queuedOffline: false,
+        persistedDurable: !this.storageWriteFailed,
       }
     }
 
-    const stored = this.upsertLocalEnvelope(candidate)
+    const { envelope: stored, persisted } = this.upsertLocalEnvelope(candidate)
+    this.observedStateById.set(stored.id, this.stateSignature(stored))
     this.broadcastWire({
       channel: this.channelName,
       senderClientId: this.clientId,
@@ -927,33 +1147,65 @@ export class ProposalBusClient {
         deduplicated: false,
         deliveredCloud: false,
         queuedOffline: false,
+        persistedDurable: persisted,
       }
     }
 
-    const cloudResult = await this.sendPublishToCloud(stored)
-    if (cloudResult.delivered) {
-      const synced = cloudResult.envelope ? this.upsertLocalEnvelope(cloudResult.envelope) : stored
-      return {
-        envelope: synced,
-        deduplicated: cloudResult.deduplicated,
-        deliveredCloud: true,
-        queuedOffline: false,
+    let resolveInFlight!: () => void
+    const inFlight = new Promise<void>(resolve => {
+      resolveInFlight = resolve
+    })
+    this.inFlightPublishes.set(stored.id, inFlight)
+
+    try {
+      const cloudResult = await this.sendPublishToCloud(stored)
+      if (cloudResult.delivered) {
+        let synced = stored
+        if (cloudResult.envelope) {
+          if (cloudResult.envelope.id !== stored.id) {
+            this.idAliases.set(stored.id, cloudResult.envelope.id)
+          }
+          const merged = this.upsertLocalEnvelope(cloudResult.envelope)
+          synced = merged.envelope
+          if (merged.changed) {
+            this.observedStateById.set(synced.id, this.stateSignature(synced))
+            this.broadcastWire({
+              channel: this.channelName,
+              senderClientId: this.clientId,
+              type: 'publish',
+              envelope: synced,
+            })
+            this.emit({ type: 'sync', envelope: synced, transport: 'cloud' })
+          }
+        }
+        return {
+          envelope: synced,
+          deduplicated: cloudResult.deduplicated,
+          deliveredCloud: true,
+          queuedOffline: false,
+          persistedDurable: persisted,
+        }
       }
-    }
-    if (cloudResult.retryable) {
-      this.enqueueOutbox({ kind: 'publish', envelope: stored })
+      if (cloudResult.retryable) {
+        const queuedDurable = this.enqueueOutbox({ kind: 'publish', envelope: stored })
+        return {
+          envelope: stored,
+          deduplicated: false,
+          deliveredCloud: false,
+          queuedOffline: true,
+          persistedDurable: persisted && queuedDurable,
+        }
+      }
       return {
         envelope: stored,
         deduplicated: false,
         deliveredCloud: false,
-        queuedOffline: true,
+        queuedOffline: false,
+        persistedDurable: persisted,
       }
-    }
-    return {
-      envelope: stored,
-      deduplicated: false,
-      deliveredCloud: false,
-      queuedOffline: false,
+    } finally {
+      this.inFlightPublishes.delete(stored.id)
+      resolveInFlight()
     }
   }
 
@@ -962,26 +1214,67 @@ export class ProposalBusClient {
     action: ProposalDecisionAction,
     options: { undoToken?: string } = {},
   ): Promise<DecideResult> {
-    const existing = this.getById(id)
+    // Wait for any in-flight publish of this exact proposal so remote /decide never races ahead of POST /v1/proposals.
+    const pendingFlight = this.inFlightPublishes.get(id) ?? this.inFlightPublishes.get(this.resolveCanonicalId(id))
+    if (pendingFlight) {
+      await pendingFlight
+    }
+
+    const canonicalId = this.resolveCanonicalId(id)
+    const existing = this.getById(canonicalId)
+
+    // Allow token-backed Undo even if the envelope was evicted from local cache.
     if (!existing) {
-      return { envelope: null, deliveredCloud: false, queuedOffline: false }
+      if (action === 'undo' && options.undoToken) {
+        void this.notifyDesktopDecide(canonicalId, 'undo', options.undoToken)
+        if (!this.cloud) {
+          return { envelope: null, deliveredCloud: false, queuedOffline: false, persistedDurable: true }
+        }
+        const cloudResult = await this.sendDecideToCloud(canonicalId, 'undo', options.undoToken)
+        if (cloudResult.delivered) {
+          return {
+            envelope: cloudResult.envelope ?? null,
+            deliveredCloud: true,
+            queuedOffline: false,
+            persistedDurable: true,
+          }
+        }
+        if (cloudResult.retryable) {
+          const queuedDurable = this.enqueueOutbox({
+            kind: 'decide',
+            proposalId: canonicalId,
+            action: 'undo',
+            undoToken: options.undoToken,
+          })
+          return {
+            envelope: null,
+            deliveredCloud: false,
+            queuedOffline: true,
+            persistedDurable: queuedDurable,
+          }
+        }
+      }
+      return { envelope: null, deliveredCloud: false, queuedOffline: false, persistedDurable: true }
     }
 
     const tokenToUse = options.undoToken ?? existing.undoToken
     if (action === 'undo' && options.undoToken && options.undoToken !== existing.undoToken) {
       throw new Error('Undo token does not match proposal.')
     }
-    if ((action === 'accept' || action === 'dismiss') && existing.status === 'undone') {
-      return { envelope: existing, deliveredCloud: false, queuedOffline: false }
+    if ((action === 'accept' || action === 'dismiss' || action === 'reopen') && existing.status === 'undone') {
+      return { envelope: existing, deliveredCloud: false, queuedOffline: false, persistedDurable: !this.storageWriteFailed }
     }
 
     const nextStatus = statusForDecisionAction(action)
+    const prevTs = Date.parse(existing.updatedAt ?? existing.createdAt)
+    const nextTs = Math.max(this.now(), Number.isFinite(prevTs) ? prevTs + 1 : this.now())
     const updated: PureProposalEnvelope = {
       ...existing,
       status: nextStatus,
-      updatedAt: new Date(this.now()).toISOString(),
+      updatedAt: new Date(nextTs).toISOString(),
     }
-    this.upsertLocalEnvelope(updated)
+    const { persisted } = this.upsertLocalEnvelope(updated)
+    this.observedStateById.set(updated.id, this.stateSignature(updated))
     this.broadcastWire({
       channel: this.channelName,
       senderClientId: this.clientId,
@@ -990,35 +1283,67 @@ export class ProposalBusClient {
       envelope: updated,
     })
     this.emit({ type: 'decide', action, envelope: updated, transport: 'local' })
-    void this.notifyDesktopDecide(id, action, action === 'undo' ? tokenToUse : undefined)
+    void this.notifyDesktopDecide(updated.id, action, action === 'undo' ? tokenToUse : undefined)
 
     if (!this.cloud) {
-      return { envelope: updated, deliveredCloud: false, queuedOffline: false }
+      return { envelope: updated, deliveredCloud: false, queuedOffline: false, persistedDurable: persisted }
+    }
+
+    // Check if an unsent publish for this proposal is sitting in the outbox for the current relay/account.
+    const relayUrl = this.currentRelayUrl()
+    const authScope = this.currentAuthScope()
+    const outbox = this.readOutbox()
+    const unsentPubIdx = outbox.findIndex(
+      item =>
+        item.kind === 'publish' &&
+        item.relayUrl === relayUrl &&
+        item.authScope === authScope &&
+        (item.envelope?.id === updated.id || item.envelope?.id === id),
+    )
+
+    if (unsentPubIdx >= 0) {
+      if (action === 'undo') {
+        // Cancel unsent publish cleanly so a revoked proposal is never sent when connectivity returns.
+        const filtered = outbox.filter((_, idx) => idx !== unsentPubIdx)
+        const ok = this.writeOutbox(filtered)
+        return { envelope: updated, deliveredCloud: true, queuedOffline: false, persistedDurable: persisted && ok }
+      }
+      // For accept/dismiss/reopen while publish is still queued, queue the decision behind the publish.
+      const queuedDurable = this.enqueueOutbox({
+        kind: 'decide',
+        proposalId: updated.id,
+        action,
+      })
+      return { envelope: updated, deliveredCloud: false, queuedOffline: true, persistedDurable: persisted && queuedDurable }
     }
 
     const cloudResult = await this.sendDecideToCloud(
-      id,
+      updated.id,
       action,
       action === 'undo' ? tokenToUse : undefined,
     )
     if (cloudResult.delivered) {
-      const synced = cloudResult.envelope ? this.upsertLocalEnvelope(cloudResult.envelope) : updated
-      return { envelope: synced, deliveredCloud: true, queuedOffline: false }
+      const synced = cloudResult.envelope ? this.upsertLocalEnvelope(cloudResult.envelope).envelope : updated
+      return { envelope: synced, deliveredCloud: true, queuedOffline: false, persistedDurable: persisted }
     }
     if (cloudResult.retryable) {
-      this.enqueueOutbox({
+      const queuedDurable = this.enqueueOutbox({
         kind: 'decide',
-        proposalId: id,
+        proposalId: updated.id,
         action,
         undoToken: action === 'undo' ? tokenToUse : undefined,
       })
-      return { envelope: updated, deliveredCloud: false, queuedOffline: true }
+      return { envelope: updated, deliveredCloud: false, queuedOffline: true, persistedDurable: persisted && queuedDurable }
     }
-    return { envelope: updated, deliveredCloud: false, queuedOffline: false }
+    return { envelope: updated, deliveredCloud: false, queuedOffline: false, persistedDurable: persisted }
   }
 
   async undo(id: string, undoToken?: string): Promise<DecideResult> {
     return this.decide(id, 'undo', { undoToken })
+  }
+
+  async reopen(id: string): Promise<DecideResult> {
+    return this.decide(id, 'reopen')
   }
 
   private async sendPublishToCloud(envelope: PureProposalEnvelope): Promise<{
@@ -1027,12 +1352,11 @@ export class ProposalBusClient {
     deduplicated: boolean
     envelope?: PureProposalEnvelope
   }> {
-    const fetchFn = this.getFetch()
-    if (!this.cloud || !fetchFn) {
+    if (!this.cloud || !this.getFetch()) {
       return { delivered: false, retryable: false, deduplicated: false }
     }
     try {
-      const res = await fetchFn(`${this.cloud.baseUrl}/v1/proposals`, {
+      const res = await this.fetchWithTimeout(`${this.cloud.baseUrl}/v1/proposals`, {
         method: 'POST',
         headers: this.buildCloudHeaders(true),
         credentials: this.cloud.credentials ?? 'include',
@@ -1067,12 +1391,11 @@ export class ProposalBusClient {
     retryable: boolean
     envelope?: PureProposalEnvelope
   }> {
-    const fetchFn = this.getFetch()
-    if (!this.cloud || !fetchFn) {
+    if (!this.cloud || !this.getFetch()) {
       return { delivered: false, retryable: false }
     }
     try {
-      const res = await fetchFn(
+      const res = await this.fetchWithTimeout(
         `${this.cloud.baseUrl}/v1/proposals/${encodeURIComponent(proposalId)}/decide`,
         {
           method: 'POST',
@@ -1098,83 +1421,136 @@ export class ProposalBusClient {
 
   async flushOutbox(): Promise<{ flushed: number; remaining: number }> {
     if (!this.cloud) return { flushed: 0, remaining: this.readOutbox().length }
-    const queue = this.readOutbox()
-    if (queue.length === 0) return { flushed: 0, remaining: 0 }
+    const relayUrl = this.currentRelayUrl()
+    const authScope = this.currentAuthScope()
+    const snapshot = this.readOutbox()
+    if (snapshot.length === 0) return { flushed: 0, remaining: 0 }
 
-    const remaining: CloudOutboxItem[] = []
+    const completedOpIds = new Set<string>()
+    const retriedAttempts = new Map<string, number>()
+    const blockedProposalIds = new Set<string>()
     let flushed = 0
-    for (const item of queue) {
+
+    for (const item of snapshot) {
+      // Strictly isolate outbox entries by the relay URL and account auth scope that queued them!
+      if (item.relayUrl !== relayUrl || item.authScope !== authScope) {
+        continue
+      }
+
       if (item.kind === 'publish' && item.envelope) {
         const result = await this.sendPublishToCloud(item.envelope)
         if (result.delivered) {
           flushed += 1
-          if (result.envelope) this.upsertLocalEnvelope(result.envelope)
+          completedOpIds.add(item.opId)
+          if (result.envelope) {
+            if (result.envelope.id !== item.envelope.id) {
+              this.idAliases.set(item.envelope.id, result.envelope.id)
+            }
+            this.upsertLocalEnvelope(result.envelope)
+          }
         } else if (result.retryable) {
-          remaining.push({ ...item, attempts: item.attempts + 1 })
+          retriedAttempts.set(item.opId, item.attempts + 1)
+          blockedProposalIds.add(item.envelope.id)
+        } else {
+          // Permanent 4xx rejection
+          completedOpIds.add(item.opId)
         }
       } else if (item.kind === 'decide' && item.proposalId && item.action) {
-        const result = await this.sendDecideToCloud(item.proposalId, item.action, item.undoToken)
+        const resolvedId = this.resolveCanonicalId(item.proposalId)
+        if (blockedProposalIds.has(item.proposalId) || blockedProposalIds.has(resolvedId)) {
+          // Hold decision until its prerequisite publish succeeds.
+          continue
+        }
+        const result = await this.sendDecideToCloud(resolvedId, item.action, item.undoToken)
         if (result.delivered) {
           flushed += 1
+          completedOpIds.add(item.opId)
           if (result.envelope) this.upsertLocalEnvelope(result.envelope)
         } else if (result.retryable) {
-          remaining.push({ ...item, attempts: item.attempts + 1 })
+          retriedAttempts.set(item.opId, item.attempts + 1)
+        } else {
+          completedOpIds.add(item.opId)
         }
       }
     }
-    this.writeOutbox(remaining)
-    return { flushed, remaining: remaining.length }
+
+    // Reconcile against the LATEST outbox so operations enqueued while requests were in flight are NEVER lost!
+    const latest = this.readOutbox()
+    const next = latest
+      .filter(item => !completedOpIds.has(item.opId))
+      .map(item =>
+        retriedAttempts.has(item.opId)
+          ? { ...item, attempts: retriedAttempts.get(item.opId)! }
+          : item,
+      )
+    this.writeOutbox(next)
+    if (next.some(item => item.relayUrl === relayUrl && item.authScope === authScope)) {
+      this.scheduleOutboxRetry()
+    }
+    return { flushed, remaining: next.length }
   }
 
   async syncFromCloud(filter?: ProposalBusFilter): Promise<PureProposalEnvelope[]> {
-    const fetchFn = this.getFetch()
-    if (!this.cloud || !fetchFn) return []
+    if (!this.cloud || !this.getFetch()) return []
 
     await this.flushOutbox()
 
-    const params = new URLSearchParams()
-    if (filter?.targetApp) params.set('targetApp', filter.targetApp)
-    if (filter?.sourceApp) params.set('sourceApp', filter.sourceApp)
-    if (filter?.kind) params.set('kind', filter.kind)
-    if (filter?.status) params.set('status', filter.status)
-    const qs = params.toString()
+    // Always request status=all so proposals that transitioned out of 'pending' on another device are reconciled locally.
+    const syncedAll: PureProposalEnvelope[] = []
+    let cursor: string | null = null
+    const maxPages = 10
 
     try {
-      const res = await fetchFn(
-        `${this.cloud.baseUrl}/v1/proposals${qs ? `?${qs}` : ''}`,
-        {
-          method: 'GET',
-          headers: this.buildCloudHeaders(false),
-          credentials: this.cloud.credentials ?? 'include',
-        },
-      )
-      if (!res.ok) return []
-      const data = (await res.json().catch(() => ({}))) as { proposals?: unknown[] }
-      const rawList = Array.isArray(data.proposals) ? data.proposals : []
-      const synced: PureProposalEnvelope[] = []
-      const prevById = new Map(this.readStoredEnvelopes().map(e => [e.id, e]))
+      for (let page = 0; page < maxPages; page += 1) {
+        const params = new URLSearchParams()
+        if (filter?.targetApp) params.set('targetApp', filter.targetApp)
+        if (filter?.sourceApp) params.set('sourceApp', filter.sourceApp)
+        if (filter?.kind) params.set('kind', filter.kind)
+        params.set('status', 'all')
+        if (cursor) params.set('cursor', cursor)
+        const qs = params.toString()
 
-      for (const raw of rawList) {
-        const valid = validateProposalEnvelope(raw)
-        if (!valid) continue
-        const prev = prevById.get(valid.id)
-        const merged = this.upsertLocalEnvelope(valid)
-        synced.push(merged)
-        if (!prev) {
-          this.emit({ type: 'sync', envelope: merged, transport: 'cloud' })
-        } else if (prev.status !== merged.status || prev.updatedAt !== merged.updatedAt) {
-          const action: ProposalDecisionAction | undefined =
-            merged.status === 'accepted'
-              ? 'accept'
-              : merged.status === 'dismissed'
-                ? 'dismiss'
-                : merged.status === 'undone'
-                  ? 'undo'
-                  : undefined
-          this.emit({ type: 'decide', envelope: merged, action, transport: 'cloud' })
+        const res = await this.fetchWithTimeout(
+          `${this.cloud.baseUrl}/v1/proposals${qs ? `?${qs}` : ''}`,
+          {
+            method: 'GET',
+            headers: this.buildCloudHeaders(false),
+            credentials: this.cloud.credentials ?? 'include',
+          },
+        )
+        if (!res.ok) break
+        const data = (await res.json().catch(() => ({}))) as {
+          proposals?: unknown[]
+          hasMore?: boolean
+          nextCursor?: string | null
         }
+        const rawList = Array.isArray(data.proposals) ? data.proposals : []
+
+        for (const raw of rawList) {
+          const valid = validateProposalEnvelope(raw)
+          if (!valid) continue
+          const prevSig = this.observedStateById.get(valid.id)
+          const { envelope: merged, changed } = this.upsertLocalEnvelope(valid)
+          syncedAll.push(merged)
+          const nextSig = this.stateSignature(merged)
+          if (!prevSig) {
+            this.observedStateById.set(merged.id, nextSig)
+            this.emit({ type: 'sync', envelope: merged, transport: 'cloud' })
+          } else if (changed && prevSig !== nextSig) {
+            this.observedStateById.set(merged.id, nextSig)
+            this.emit({
+              type: 'decide',
+              envelope: merged,
+              action: actionForStatus(merged.status),
+              transport: 'cloud',
+            })
+          }
+        }
+
+        if (!data.hasMore || !data.nextCursor) break
+        cursor = data.nextCursor
       }
-      return synced
+      return syncedAll.filter(env => matchesProposalFilter(env, filter))
     } catch {
       return []
     }
@@ -1183,6 +1559,7 @@ export class ProposalBusClient {
   dispose(): void {
     this.disposed = true
     this.clearCloudPolling()
+    this.clearRetryTimer()
     for (const fn of this.cleanupFns) {
       try {
         fn()
