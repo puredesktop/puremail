@@ -595,6 +595,7 @@ export class ProposalBusClient {
   private idAliases = new Map<string, string>()
   private observedStateById = new Map<string, string>()
   private inFlightPublishes = new Map<string, Promise<void>>()
+  private activeFlushPromise: Promise<{ flushed: number; remaining: number }> | null = null
   private retryTimer: ReturnType<typeof setTimeout> | null = null
   private listeners = new Set<{ listener: ProposalBusListener; filter?: ProposalBusFilter }>()
   private cleanupFns: Array<() => void> = []
@@ -875,16 +876,31 @@ export class ProposalBusClient {
     const relayUrl = this.currentRelayUrl()
     const authScope = this.currentAuthScope()
     const current = this.readOutbox()
-    const duplicate = current.some(existing => {
-      if (existing.relayUrl !== relayUrl || existing.authScope !== authScope) return false
-      if (item.kind === 'publish' && existing.kind === 'publish') {
-        return existing.envelope?.idempotencyKey === item.envelope?.idempotencyKey
-      }
-      if (item.kind === 'decide' && existing.kind === 'decide') {
-        return existing.proposalId === item.proposalId && existing.action === item.action
-      }
-      return false
-    })
+    const duplicate =
+      item.kind === 'publish'
+        ? current.some(
+            existing =>
+              existing.relayUrl === relayUrl &&
+              existing.authScope === authScope &&
+              existing.kind === 'publish' &&
+              existing.envelope?.idempotencyKey === item.envelope?.idempotencyKey,
+          )
+        : (() => {
+            // Only deduplicate a decide against the MOST RECENT queued decision for this proposal
+            // so accept -> reopen -> accept preserves the final accept cleanly.
+            for (let i = current.length - 1; i >= 0; i -= 1) {
+              const existing = current[i]!
+              if (
+                existing.relayUrl === relayUrl &&
+                existing.authScope === authScope &&
+                existing.kind === 'decide' &&
+                existing.proposalId === item.proposalId
+              ) {
+                return existing.action === item.action
+              }
+            }
+            return false
+          })()
     if (duplicate) return !this.outboxWriteFailed
     current.push({
       ...item,
@@ -1075,19 +1091,23 @@ export class ProposalBusClient {
     return null
   }
 
-  private async fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+  private async fetchJsonWithTimeout<T>(
+    url: string,
+    init: RequestInit,
+  ): Promise<{ ok: boolean; status: number; data: T | null }> {
     const fetchFn = this.getFetch()
     if (!fetchFn) throw new Error('fetch unavailable')
     const timeoutMs = this.cloud?.timeoutMs ?? PROPOSAL_BUS_DEFAULT_CLOUD_TIMEOUT_MS
-    if (typeof AbortController === 'undefined' || timeoutMs <= 0) {
-      return fetchFn(url, init)
-    }
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    const controller =
+      typeof AbortController !== 'undefined' && timeoutMs > 0 ? new AbortController() : null
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null
     try {
-      return await fetchFn(url, { ...init, signal: controller.signal })
+      const res = await fetchFn(url, controller ? { ...init, signal: controller.signal } : init)
+      // Keep the timeout active through full body parsing so stalled bodies cannot hang!
+      const data = res.ok ? ((await res.json().catch(() => null)) as T | null) : null
+      return { ok: res.ok, status: res.status, data }
     } finally {
-      clearTimeout(timer)
+      if (timer) clearTimeout(timer)
     }
   }
 
@@ -1130,6 +1150,15 @@ export class ProposalBusClient {
       }
     }
 
+    // Register in-flight publish gate BEFORE notifying subscribers so an immediate subscriber decide() awaits it!
+    const releaseRef: { fn: (() => void) | null } = { fn: null }
+    if (this.cloud) {
+      const inFlight = new Promise<void>(resolve => {
+        releaseRef.fn = resolve
+      })
+      this.inFlightPublishes.set(candidate.id, inFlight)
+    }
+
     const { envelope: stored, persisted } = this.upsertLocalEnvelope(candidate)
     this.observedStateById.set(stored.id, this.stateSignature(stored))
     this.broadcastWire({
@@ -1150,12 +1179,6 @@ export class ProposalBusClient {
         persistedDurable: persisted,
       }
     }
-
-    let resolveInFlight!: () => void
-    const inFlight = new Promise<void>(resolve => {
-      resolveInFlight = resolve
-    })
-    this.inFlightPublishes.set(stored.id, inFlight)
 
     try {
       const cloudResult = await this.sendPublishToCloud(stored)
@@ -1205,7 +1228,7 @@ export class ProposalBusClient {
       }
     } finally {
       this.inFlightPublishes.delete(stored.id)
-      resolveInFlight()
+      releaseRef.fn?.()
     }
   }
 
@@ -1356,17 +1379,17 @@ export class ProposalBusClient {
       return { delivered: false, retryable: false, deduplicated: false }
     }
     try {
-      const res = await this.fetchWithTimeout(`${this.cloud.baseUrl}/v1/proposals`, {
-        method: 'POST',
-        headers: this.buildCloudHeaders(true),
-        credentials: this.cloud.credentials ?? 'include',
-        body: JSON.stringify(envelope),
-      })
+      const res = await this.fetchJsonWithTimeout<{ proposal?: unknown; deduplicated?: boolean }>(
+        `${this.cloud.baseUrl}/v1/proposals`,
+        {
+          method: 'POST',
+          headers: this.buildCloudHeaders(true),
+          credentials: this.cloud.credentials ?? 'include',
+          body: JSON.stringify(envelope),
+        },
+      )
       if (res.ok) {
-        const data = (await res.json().catch(() => ({}))) as {
-          proposal?: unknown
-          deduplicated?: boolean
-        }
+        const data = res.data ?? {}
         const validated = validateProposalEnvelope(data.proposal) ?? envelope
         return {
           delivered: true,
@@ -1395,7 +1418,7 @@ export class ProposalBusClient {
       return { delivered: false, retryable: false }
     }
     try {
-      const res = await this.fetchWithTimeout(
+      const res = await this.fetchJsonWithTimeout<{ proposal?: unknown }>(
         `${this.cloud.baseUrl}/v1/proposals/${encodeURIComponent(proposalId)}/decide`,
         {
           method: 'POST',
@@ -1408,7 +1431,7 @@ export class ProposalBusClient {
         },
       )
       if (res.ok) {
-        const data = (await res.json().catch(() => ({}))) as { proposal?: unknown }
+        const data = res.data ?? {}
         const validated = validateProposalEnvelope(data.proposal) ?? undefined
         return { delivered: true, retryable: false, envelope: validated }
       }
@@ -1420,6 +1443,16 @@ export class ProposalBusClient {
   }
 
   async flushOutbox(): Promise<{ flushed: number; remaining: number }> {
+    if (this.activeFlushPromise) {
+      return this.activeFlushPromise
+    }
+    this.activeFlushPromise = this.runFlushOutbox().finally(() => {
+      this.activeFlushPromise = null
+    })
+    return this.activeFlushPromise
+  }
+
+  private async runFlushOutbox(): Promise<{ flushed: number; remaining: number }> {
     if (!this.cloud) return { flushed: 0, remaining: this.readOutbox().length }
     const relayUrl = this.currentRelayUrl()
     const authScope = this.currentAuthScope()
@@ -1510,20 +1543,17 @@ export class ProposalBusClient {
         if (cursor) params.set('cursor', cursor)
         const qs = params.toString()
 
-        const res = await this.fetchWithTimeout(
-          `${this.cloud.baseUrl}/v1/proposals${qs ? `?${qs}` : ''}`,
-          {
-            method: 'GET',
-            headers: this.buildCloudHeaders(false),
-            credentials: this.cloud.credentials ?? 'include',
-          },
-        )
-        if (!res.ok) break
-        const data = (await res.json().catch(() => ({}))) as {
+        const res = await this.fetchJsonWithTimeout<{
           proposals?: unknown[]
           hasMore?: boolean
           nextCursor?: string | null
-        }
+        }>(`${this.cloud.baseUrl}/v1/proposals${qs ? `?${qs}` : ''}`, {
+          method: 'GET',
+          headers: this.buildCloudHeaders(false),
+          credentials: this.cloud.credentials ?? 'include',
+        })
+        if (!res.ok) break
+        const data = res.data ?? {}
         const rawList = Array.isArray(data.proposals) ? data.proposals : []
 
         for (const raw of rawList) {
