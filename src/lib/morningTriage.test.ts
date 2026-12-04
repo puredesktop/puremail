@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ProposalBusClient, resetSharedProposalBusForTests } from './proposalBus'
 import {
   CROSS_APP_PROPOSALS_STORAGE_KEY,
   CROSS_APP_PROPOSAL_EVENT,
@@ -176,5 +177,42 @@ describe('morningTriage 2-Min Proposal Deck engine', () => {
     const deferOptions = buildMorningDeferOptions(new Date('2026-06-21T09:00:00'))
     expect(deferOptions.map(o => o.label)).toContain('Tomorrow 9am')
     expect(deferOptions.map(o => o.label)).toContain('Next Monday 9am')
+  })
+
+  it('publishes typed PureProposalEnvelope onto live Proposal Bus and revokes cleanly on Undo', async () => {
+    resetSharedProposalBusForTests()
+    const store = demoMailStore()
+    const deck = buildMorningTriageDeck(store, store.accounts[0]!.id)
+    const launchCard = deck.find(c => c.thread.id === 'thread_launch')!
+
+    const bus = new ProposalBusClient({
+      storageKey: 'test:puremail:bus:v1',
+      createBroadcastChannel: () => null,
+      tauriInvoke: null,
+      cloud: null,
+    })
+
+    const taskProposal = buildPureTasksProposal(launchCard)
+    const calProposal = buildPureCalendarProposal(launchCard)
+
+    emitCrossAppProposal(taskProposal, bus)
+    emitCrossAppProposal(calProposal, bus)
+    await Promise.resolve()
+
+    const pendingTasks = bus.list({ targetApp: 'puretasks', status: 'pending' })
+    const pendingCal = bus.list({ targetApp: 'purecalendar', status: 'pending' })
+    expect(pendingTasks).toHaveLength(1)
+    expect(pendingTasks[0]!.sourceApp).toBe('puremail')
+    expect(pendingTasks[0]!.origin.itemId).toBe('thread_launch')
+    expect(pendingTasks[0]!.origin.label).toContain('Launch copy')
+    expect(pendingCal).toHaveLength(1)
+    expect(pendingCal[0]!.kind).toBe('calendar_block')
+
+    revokeCrossAppProposal(taskProposal.id, bus)
+    await Promise.resolve()
+
+    expect(bus.list({ targetApp: 'puretasks', status: 'pending' })).toHaveLength(0)
+    expect(bus.list({ targetApp: 'puretasks', status: 'undone' })).toHaveLength(1)
+    bus.dispose()
   })
 })

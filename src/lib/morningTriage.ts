@@ -2,6 +2,13 @@ import * as chrono from 'chrono-node'
 import { buildSnoozePresets } from './timePresets'
 import { draftComposeKind, replyComposeSubject, replyToContacts } from './replyCompose'
 import {
+  createUndoToken,
+  getSharedProposalBus,
+  type CreateProposalInput,
+  type ProposalBusClient,
+  type PureProposalEnvelope,
+} from './proposalBus'
+import {
   classifyThreadForSplitInbox,
   defaultSplitInboxConfig,
   splitCategoryLabel,
@@ -27,7 +34,10 @@ export interface PureTasksProposal {
   source: 'puremail'
   sourceThreadId: string
   sourceMessageId?: string
+  sourceSubject?: string
   linkedTaskId?: string
+  busEnvelopeId?: string
+  busUndoToken?: string
   title: string
   dueHint: string
   priority: MailPriority
@@ -42,6 +52,9 @@ export interface PureCalendarProposal {
   source: 'puremail'
   sourceThreadId: string
   sourceMessageId?: string
+  sourceSubject?: string
+  busEnvelopeId?: string
+  busUndoToken?: string
   title: string
   proposedDurationMin: number
   timeHint: string
@@ -515,6 +528,8 @@ export function buildPureTasksProposal(
     source: 'puremail',
     sourceThreadId: card.thread.id,
     sourceMessageId: card.latestMessage?.id,
+    sourceSubject: card.thread.subject || cleanSubject || 'Email thread',
+    busUndoToken: createUndoToken(),
     title: title.length > 96 ? `${title.slice(0, 95)}…` : title,
     dueHint: card.proposedTimeHint ?? 'Tomorrow',
     priority,
@@ -548,6 +563,8 @@ export function buildPureCalendarProposal(
     source: 'puremail',
     sourceThreadId: card.thread.id,
     sourceMessageId: card.latestMessage?.id,
+    sourceSubject: card.thread.subject || cleanSubject || 'Email thread',
+    busUndoToken: createUndoToken(),
     title,
     proposedDurationMin: card.proposedDurationMin || 30,
     timeHint: card.proposedTimeHint ?? 'Tomorrow 10:00 AM',
@@ -649,23 +666,104 @@ export function saveCrossAppProposals(proposals: CrossAppProposal[]): CrossAppPr
   return capped
 }
 
-export function emitCrossAppProposal(proposal: CrossAppProposal): CrossAppProposal[] {
-  const existing = readCrossAppProposals().filter(item => item.id !== proposal.id)
-  const next = saveCrossAppProposals([proposal, ...existing])
+export function toProposalBusInput(proposal: CrossAppProposal): CreateProposalInput {
+  const senderLabel = proposal.sender.name || proposal.sender.email
+  const originLabel = proposal.sourceSubject?.trim() || proposal.title
+  const deepLink = `purescience://puremail/thread/${encodeURIComponent(proposal.sourceThreadId)}`
+  const undoToken = proposal.busUndoToken || createUndoToken()
+
+  if (proposal.kind === 'puretasks') {
+    return {
+      id: proposal.busEnvelopeId || proposal.id,
+      sourceApp: 'puremail',
+      targetApp: 'puretasks',
+      kind: 'task',
+      title: proposal.title,
+      body: proposal.snippet,
+      metadata: {
+        priority: proposal.priority === 'none' ? 'medium' : proposal.priority,
+        dueHint: proposal.dueHint,
+        senderName: proposal.sender.name,
+        senderEmail: proposal.sender.email,
+        sourceThreadId: proposal.sourceThreadId,
+        ...(proposal.sourceMessageId ? { sourceMessageId: proposal.sourceMessageId } : {}),
+      },
+      origin: {
+        app: 'puremail',
+        itemId: proposal.sourceThreadId,
+        label: originLabel,
+        deepLink,
+        senderOrSpeaker: senderLabel,
+        timestamp: proposal.createdAt,
+      },
+      createdAt: proposal.createdAt,
+      idempotencyKey: `puremail:task:${proposal.sourceThreadId}:${proposal.id}`,
+      undoToken,
+    }
+  }
+
+  return {
+    id: proposal.busEnvelopeId || proposal.id,
+    sourceApp: 'puremail',
+    targetApp: 'purecalendar',
+    kind: 'calendar_block',
+    title: proposal.title,
+    body: proposal.snippet,
+    metadata: {
+      durationMinutes: proposal.proposedDurationMin,
+      timeHint: proposal.timeHint,
+      priority: 'medium',
+      participants: proposal.participants.map(p => ({ name: p.name, email: p.email })),
+      senderName: proposal.sender.name,
+      senderEmail: proposal.sender.email,
+      sourceThreadId: proposal.sourceThreadId,
+      ...(proposal.sourceMessageId ? { sourceMessageId: proposal.sourceMessageId } : {}),
+    },
+    origin: {
+      app: 'puremail',
+      itemId: proposal.sourceThreadId,
+      label: originLabel,
+      deepLink,
+      senderOrSpeaker: senderLabel,
+      timestamp: proposal.createdAt,
+    },
+    createdAt: proposal.createdAt,
+    idempotencyKey: `puremail:calendar:${proposal.sourceThreadId}:${proposal.id}`,
+    undoToken,
+  }
+}
+
+export function emitCrossAppProposal(
+  proposal: CrossAppProposal,
+  bus: ProposalBusClient = getSharedProposalBus(),
+): CrossAppProposal[] {
+  const undoToken = proposal.busUndoToken || createUndoToken()
+  const enriched: CrossAppProposal = {
+    ...proposal,
+    busEnvelopeId: proposal.busEnvelopeId || proposal.id,
+    busUndoToken: undoToken,
+  }
+  const existing = readCrossAppProposals().filter(item => item.id !== enriched.id)
+  const next = saveCrossAppProposals([enriched, ...existing])
+  void bus.publish(toProposalBusInput(enriched))
   if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
     window.dispatchEvent(
       new CustomEvent(CROSS_APP_PROPOSAL_EVENT, {
-        detail: { action: 'emit', proposal },
+        detail: { action: 'emit', proposal: enriched },
       }),
     )
   }
   return next
 }
 
-export function revokeCrossAppProposal(proposalId: string): CrossAppProposal[] {
+export function revokeCrossAppProposal(
+  proposalId: string,
+  bus: ProposalBusClient = getSharedProposalBus(),
+): CrossAppProposal[] {
   const existing = readCrossAppProposals()
   const removed = existing.find(item => item.id === proposalId) ?? null
   const next = saveCrossAppProposals(existing.filter(item => item.id !== proposalId))
+  void bus.undo(removed?.busEnvelopeId ?? proposalId, removed?.busUndoToken)
   if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined' && removed) {
     window.dispatchEvent(
       new CustomEvent(CROSS_APP_PROPOSAL_EVENT, {
@@ -674,4 +772,10 @@ export function revokeCrossAppProposal(proposalId: string): CrossAppProposal[] {
     )
   }
   return next
+}
+
+export function listLivePureMailBusProposals(
+  bus: ProposalBusClient = getSharedProposalBus(),
+): PureProposalEnvelope[] {
+  return bus.list({ sourceApp: 'puremail', status: 'all' })
 }

@@ -642,27 +642,34 @@ const ConfirmedStrip = styled.div`
   align-items: center;
   gap: 6px;
   min-width: 0;
+  max-width: 100%;
 `
 
-/** What already happened on this card: green "done", with its own Undo beside it. */
+/**
+ * What already happened on this card: green "done" on its tint with a square 3px accent bar at the left, the message taking
+ * the room and its own Undo pinned to the right end. On a phone each chip takes the full row so long titles wrap, not overflow.
+ */
 const ConfirmedChip = styled.div`
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   max-width: 100%;
   min-height: 28px;
-  padding: 0 8px;
+  padding: 0 6px 0 8px;
   border: 1px solid var(--p-done-line);
+  border-left: 3px solid var(--p-done-text);
   border-radius: 0;
   background: var(--p-done-tint);
   color: var(--p-done-on-tint);
+  font-family: var(--platform-typography-font-family, sans-serif);
   font-size: 12px;
   font-weight: 500;
   line-height: 1.35;
 
   & > button {
-    margin-right: -4px;
+    margin-left: auto;
   }
 
   & > svg {
@@ -671,12 +678,15 @@ const ConfirmedChip = styled.div`
   }
 
   & > span {
+    flex: 1 1 auto;
     min-width: 0;
     padding: 4px 0;
     overflow-wrap: anywhere;
+    text-wrap: pretty;
   }
 
   ${onPhone(`
+    flex: 1 1 100%;
     min-height: 44px;
   `)}
 `
@@ -1684,8 +1694,8 @@ export function MorningTriageDeck({
                     <Check size={13} aria-hidden="true" />
                     <span>
                       {prop.kind === 'puretasks'
-                        ? `Queued for PureTasks (local outbox): ${prop.title}`
-                        : `Queued for PureCalendar (local outbox): ${prop.title} (${prop.proposedDurationMin}m · ${prop.timeHint})`}
+                        ? `Sent live to PureTasks (Proposal Bus): ${prop.title}`
+                        : `Sent live to PureCalendar (Proposal Bus): ${prop.title} (${prop.proposedDurationMin}m · ${prop.timeHint})`}
                     </span>
                     <InlineUndoLink
                       type="button"
