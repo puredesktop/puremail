@@ -459,6 +459,7 @@ export function MailTopBar({
               if (event.key === 'Enter') {
                 event.preventDefault()
                 applySearchQuery(draftQuery)
+                setSearchPanelOpen(false)
                 return
               }
               if (event.key !== 'Escape') return
